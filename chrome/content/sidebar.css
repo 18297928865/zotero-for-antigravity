@@ -1,4 +1,4 @@
-/* Zotero for Antigravity - Lightweight Native-Adaptive Sidebar CSS */
+/* Zotero for Antigravity - Lightweight Native-Adaptive Sidebar CSS (Full Hover & Click Feedback) */
 .ag-root {
   display: flex;
   flex-direction: column;
@@ -49,6 +49,17 @@
   cursor: pointer;
   font-size: 12px;
   font-weight: 500;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.1s ease;
+}
+
+.ag-tab-btn:hover:not(.active) {
+  background: rgba(37, 99, 235, 0.12);
+  border-color: rgba(37, 99, 235, 0.45);
+  color: #2563eb;
+}
+
+.ag-tab-btn:active {
+  transform: scale(0.96);
 }
 
 .ag-tab-btn.active {
@@ -88,11 +99,22 @@
   color: inherit;
   cursor: pointer;
   font-size: 12px;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.1s ease, opacity 0.15s ease;
+}
+
+.ag-btn:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.12);
+  border-color: rgba(37, 99, 235, 0.5);
+  color: #2563eb;
+}
+
+.ag-btn:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .ag-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
+  opacity: 0.6;
+  cursor: wait;
 }
 
 .ag-btn-primary {
@@ -102,6 +124,12 @@
   font-weight: 600;
 }
 
+.ag-btn-primary:hover:not(:disabled) {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  color: #ffffff;
+}
+
 .ag-btn-accent {
   background: #059669;
   border-color: #059669;
@@ -109,14 +137,36 @@
   font-weight: 600;
 }
 
+.ag-btn-accent:hover:not(:disabled) {
+  background: #047857;
+  border-color: #047857;
+  color: #ffffff;
+}
+
 .ag-link-btn {
-  padding: 2px 6px;
+  padding: 2px 7px;
   border-radius: 4px;
   border: 1px solid rgba(59, 130, 246, 0.35);
   background: rgba(59, 130, 246, 0.08);
   color: #2563eb;
   cursor: pointer;
   font-size: 11px;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+}
+
+.ag-link-btn:hover:not(:disabled) {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+.ag-link-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.ag-link-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 .ag-select,
@@ -131,6 +181,21 @@
   color: inherit;
   font-size: 12px;
   font-family: inherit;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.ag-select:hover,
+.ag-input:hover,
+.ag-textarea:hover {
+  border-color: rgba(37, 99, 235, 0.5);
+}
+
+.ag-select:focus,
+.ag-input:focus,
+.ag-textarea:focus {
+  outline: none;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
 }
 
 .ag-select-sm {
@@ -191,6 +256,12 @@
   border-radius: 6px;
   border: 1px solid rgba(128, 128, 128, 0.18);
   background: rgba(128, 128, 128, 0.03);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.ag-trans-item:hover {
+  border-color: rgba(37, 99, 235, 0.35);
+  background: rgba(37, 99, 235, 0.04);
 }
 
 .ag-trans-item.is-heading .ag-trans-zh {
@@ -209,7 +280,7 @@
   gap: 6px;
   margin-top: 4px;
   font-size: 11px;
-  opacity: 0.75;
+  opacity: 0.8;
 }
 
 .ag-trans-en {
@@ -325,7 +396,14 @@
   color: inherit;
   cursor: pointer;
   font-weight: 700;
-  padding: 0 2px;
+  padding: 0 3px;
+  border-radius: 50%;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.ag-chip-x:hover {
+  background: rgba(239, 68, 68, 0.18);
+  color: #dc2626;
 }
 
 .ag-dropzone {
@@ -336,13 +414,19 @@
   cursor: pointer;
   font-size: 12px;
   opacity: 0.9;
+  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
 }
 
+.ag-dropzone:hover,
 .ag-dropzone.dragover,
 .ag-dropzone:focus {
   outline: none;
-  background: rgba(59, 130, 246, 0.1);
+  background: rgba(59, 130, 246, 0.12);
   border-color: #2563eb;
+}
+
+.ag-dropzone:active {
+  transform: scale(0.98);
 }
 
 .ag-summary-card {

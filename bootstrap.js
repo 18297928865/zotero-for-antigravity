@@ -386,13 +386,30 @@ function injectLibraryToolbarButton(window) {
           0%, 100% { opacity: 1; }
           50% { opacity: 0.45; }
         }
-        /* Prevent any stale text from ever overflowing the far-right sidenav icon button */
+        /* Prevent any stale text from ever overflowing the far-right sidenav icon button, with crisp hover/click feedback */
         item-pane-sidenav .btn[data-pane="zotero-antigravity-sidebar"] {
           font-size: 0 !important;
           line-height: 0 !important;
           color: transparent !important;
           overflow: hidden !important;
           text-indent: -9999px !important;
+          cursor: pointer !important;
+          border-radius: 6px !important;
+          transition: background-color 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease !important;
+        }
+        item-pane-sidenav .btn[data-pane="zotero-antigravity-sidebar"]:hover {
+          background-color: rgba(37, 99, 235, 0.16) !important;
+          box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.45) !important;
+          transform: scale(1.06) !important;
+        }
+        item-pane-sidenav .btn[data-pane="zotero-antigravity-sidebar"]:active {
+          background-color: rgba(37, 99, 235, 0.28) !important;
+          transform: scale(0.94) !important;
+        }
+        item-pane-sidenav .btn[data-pane="zotero-antigravity-sidebar"].active,
+        item-pane-sidenav .btn[data-pane="zotero-antigravity-sidebar"][aria-selected="true"] {
+          background-color: rgba(37, 99, 235, 0.18) !important;
+          box-shadow: inset 0 0 0 1.5px #2563eb !important;
         }
       `;
       (doc.head || doc.documentElement).appendChild(style);
@@ -413,6 +430,15 @@ function injectLibraryToolbarButton(window) {
     btn.setAttribute("image", iconUri);
     btn.style.listStyleImage = `url("${iconUri}")`;
     btn.addEventListener("command", () => {
+      try {
+        const pw = new Zotero.ProgressWindow({ closeOnClick: true });
+        pw.changeHeadline("Zotero for Antigravity");
+        pw.addDescription("已收到翻译指令，正在准备所选文献...");
+        pw.show();
+        pw.startCloseTimer(2200);
+      } catch (_e) {
+        // ignore
+      }
       translateSelectedItems(getSelectedItems(window));
     });
     toolbar.appendChild(btn);

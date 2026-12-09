@@ -79,6 +79,43 @@
               ? annotation.position.pageIndex + 1
               : null;
 
+          if (!doc.getElementById("ag-popup-style")) {
+            const pst = doc.createElement("style");
+            pst.id = "ag-popup-style";
+            pst.textContent = `
+              .ag-pop-btn {
+                padding: 3px 9px;
+                border-radius: 6px;
+                font-size: 12px;
+                font-weight: 600;
+                cursor: pointer;
+                transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+              }
+              .ag-pop-btn:active { transform: scale(0.95); }
+              .ag-pop-ask {
+                border: 1px solid #3b82f6;
+                background: #eff6ff;
+                color: #1d4ed8;
+              }
+              .ag-pop-ask:hover {
+                background: #2563eb;
+                border-color: #2563eb;
+                color: #ffffff;
+              }
+              .ag-pop-lookup {
+                border: 1px solid #10b981;
+                background: #ecfdf5;
+                color: #047857;
+              }
+              .ag-pop-lookup:hover {
+                background: #059669;
+                border-color: #059669;
+                color: #ffffff;
+              }
+            `;
+            (doc.head || doc.documentElement).appendChild(pst);
+          }
+
           const wrapper = doc.createElement("div");
           wrapper.style.cssText =
             "display:flex;flex-direction:column;gap:6px;margin-top:6px;padding-top:6px;border-top:1px solid rgba(128,128,128,0.25);max-width:340px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;";
@@ -86,13 +123,13 @@
           const btnRow = doc.createElement("div");
           btnRow.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;align-items:center;";
 
-          // Button 1: Ask Antigravity AI (opens right sidebar & focuses Q&A tab!)
+          // Button 1: Ask Antigravity AI (opens right sidebar & focuses Q&A tab with real-time confirmation!)
           const askBtn = doc.createElement("button");
           askBtn.type = "button";
+          askBtn.className = "ag-pop-btn ag-pop-ask";
           askBtn.textContent = "问 Antigravity";
-          askBtn.style.cssText =
-            "padding:3px 9px;border-radius:6px;border:1px solid #3b82f6;background:#eff6ff;color:#1d4ed8;font-size:12px;cursor:pointer;font-weight:600;";
           askBtn.addEventListener("click", async () => {
+            askBtn.textContent = "已发至问答 ✓";
             try {
               if (typeof reader.setContextPaneOpen === "function") {
                 await reader.setContextPaneOpen(true);
@@ -106,6 +143,7 @@
                 });
               }
             } catch (e) {
+              askBtn.textContent = "发送失败";
               if (typeof Zotero !== "undefined" && Zotero.logError) Zotero.logError(e);
             }
           });
@@ -118,10 +156,9 @@
 
           const lookupBtn = doc.createElement("button");
           lookupBtn.type = "button";
+          lookupBtn.className = "ag-pop-btn ag-pop-lookup";
           const inTranslatedDoc = isTranslatedAttachment(attItem);
           lookupBtn.textContent = inTranslatedDoc ? "查看英文原文" : "查看本地译文";
-          lookupBtn.style.cssText =
-            "padding:3px 9px;border-radius:6px;border:1px solid #10b981;background:#ecfdf5;color:#047857;font-size:12px;cursor:pointer;font-weight:600;";
 
           const runLocalLookup = async (silentIfMissing) => {
             const alignment = await NS.MemoryManager.loadAlignment(parentItem.key);
@@ -318,18 +355,30 @@
           sideBtn.title = "在右侧边栏打开纯文字对照译文（不显示图片，节省空间与内存）";
           sideBtn.textContent = "边栏译文";
           sideBtn.addEventListener("click", async () => {
+            const orig = sideBtn.textContent;
+            sideBtn.textContent = "展开中…";
             try {
               if (typeof reader.setContextPaneOpen === "function") {
                 await reader.setContextPaneOpen(true);
               }
-              const currentPage =
-                reader.state && typeof reader.state.pageIndex === "number" ? reader.state.pageIndex + 1 : null;
+              const pageIdx =
+                reader.state && typeof reader.state.pageIndex === "number"
+                  ? reader.state.pageIndex
+                  : reader._state && typeof reader._state.pageIndex === "number"
+                    ? reader._state.pageIndex
+                    : null;
+              const currentPage = pageIdx !== null ? pageIdx + 1 : null;
               if (NS.SidebarUI && NS.SidebarUI.openAndFocusSidebar) {
                 NS.SidebarUI.openAndFocusSidebar(parentItem, "translation", { scrollToPage: currentPage });
               } else if (NS.SidebarUI && NS.SidebarUI.openTabForItem) {
                 NS.SidebarUI.openTabForItem(parentItem, "translation", { scrollToPage: currentPage });
               }
+              sideBtn.textContent = "已展开 ✓";
+              setTimeout(() => {
+                sideBtn.textContent = orig;
+              }, 1400);
             } catch (e) {
+              sideBtn.textContent = orig;
               if (typeof Zotero !== "undefined" && Zotero.logError) Zotero.logError(e);
             }
           });

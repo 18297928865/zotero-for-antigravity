@@ -104,76 +104,81 @@
     const { body, doc } = paneInfo;
     if (!body || !doc || !body.isConnected) return;
 
+    const seq = (paneInfo._renderSeq = (paneInfo._renderSeq || 0) + 1);
     const parentItem = resolveRegularParent(paneInfo.item) || uiState.currentParentItem;
 
     try {
       injectStyles(doc, body);
-      // Preserve our root container cleanly without touching any Zotero-injected <linkset>
+      // Build entire UI inside a detached fragment and swap atomically so concurrent renders never duplicate DOM!
+      const frag = doc.createDocumentFragment();
+
+      if (!parentItem) {
+        frag.appendChild(el(doc, "div", { className: "ag-empty" }, "请选中或打开一篇文献以启用 Antigravity 助手。"));
+      } else {
+        // Top paper badge
+        const title = (parentItem.getField && parentItem.getField("title")) || "当前文献";
+        const settings = NS.Config.loadSettings();
+        const activeProv = NS.Config.getProvider(settings, settings.activeChatProviderId);
+
+        const header = el(doc, "div", { className: "ag-top-bar" });
+        header.appendChild(el(doc, "div", { className: "ag-paper-title", title }, title));
+        header.appendChild(
+          el(
+            doc,
+            "div",
+            { className: "ag-model-pill" },
+            `AI：${activeProv.name} / ${settings.activeChatModel || activeProv.selectedModel || "default"}`
+          )
+        );
+        frag.appendChild(header);
+
+        // 3-Tab Switcher
+        const tabBar = el(doc, "div", { className: "ag-tabs" });
+        const tabs = [
+          { id: "translation", label: "对照译文" },
+          { id: "qa", label: "AI 文献问答" },
+          { id: "image-note", label: "图片笔记" },
+        ];
+        for (const t of tabs) {
+          const btn = el(
+            doc,
+            "button",
+            {
+              type: "button",
+              className: "ag-tab-btn" + (uiState.activeTab === t.id ? " active" : ""),
+              onClick: () => {
+                uiState.activeTab = t.id;
+                renderCurrentView();
+              },
+            },
+            t.label
+          );
+          tabBar.appendChild(btn);
+        }
+        frag.appendChild(tabBar);
+
+        // Active tab body
+        const panel = el(doc, "div", { className: "ag-panel" });
+        frag.appendChild(panel);
+
+        if (uiState.activeTab === "translation") {
+          await renderTranslationTab(doc, panel, parentItem);
+        } else if (uiState.activeTab === "qa") {
+          await renderQATab(doc, panel, parentItem);
+        } else {
+          await renderImageNoteTab(doc, panel, parentItem);
+        }
+      }
+
+      // Guard against stale async render completing after a newer render started
+      if (paneInfo._renderSeq !== seq || !body.isConnected) return;
+
       let container = body.querySelector ? body.querySelector(".ag-root") : null;
       if (!container) {
         container = el(doc, "div", { className: "ag-root" });
         body.appendChild(container);
       }
-      container.replaceChildren();
-
-      if (!parentItem) {
-        container.appendChild(el(doc, "div", { className: "ag-empty" }, "请选中或打开一篇文献以启用 Antigravity 助手。"));
-        return;
-      }
-
-      // Top paper badge
-      const title = (parentItem.getField && parentItem.getField("title")) || "当前文献";
-      const settings = NS.Config.loadSettings();
-      const activeProv = NS.Config.getProvider(settings, settings.activeChatProviderId);
-
-      const header = el(doc, "div", { className: "ag-top-bar" });
-      header.appendChild(el(doc, "div", { className: "ag-paper-title", title }, title));
-      header.appendChild(
-        el(
-          doc,
-          "div",
-          { className: "ag-model-pill" },
-          `AI：${activeProv.name} / ${settings.activeChatModel || activeProv.selectedModel || "default"}`
-        )
-      );
-      container.appendChild(header);
-
-      // 3-Tab Switcher
-      const tabBar = el(doc, "div", { className: "ag-tabs" });
-      const tabs = [
-        { id: "translation", label: "对照译文" },
-        { id: "qa", label: "AI 文献问答" },
-        { id: "image-note", label: "图片笔记" },
-      ];
-      for (const t of tabs) {
-        const btn = el(
-          doc,
-          "button",
-          {
-            type: "button",
-            className: "ag-tab-btn" + (uiState.activeTab === t.id ? " active" : ""),
-            onClick: () => {
-              uiState.activeTab = t.id;
-              renderCurrentView();
-            },
-          },
-          t.label
-        );
-        tabBar.appendChild(btn);
-      }
-      container.appendChild(tabBar);
-
-      // Active tab body
-      const panel = el(doc, "div", { className: "ag-panel" });
-      container.appendChild(panel);
-
-      if (uiState.activeTab === "translation") {
-        await renderTranslationTab(doc, panel, parentItem);
-      } else if (uiState.activeTab === "qa") {
-        await renderQATab(doc, panel, parentItem);
-      } else {
-        await renderImageNoteTab(doc, panel, parentItem);
-      }
+      container.replaceChildren(frag);
     } catch (err) {
       if (typeof Zotero !== "undefined" && Zotero.logError) Zotero.logError(err);
       try {
@@ -504,20 +509,21 @@
         metaRow.appendChild(el(doc, "span", {}, `${p.id} · p.${p.page || "?"}${roleTag}`));
 
         const enBox = el(doc, "div", { className: "ag-trans-en", style: "display:none;" }, p.en || "");
-        metaRow.appendChild(
-          el(
-            doc,
-            "button",
-            {
-              type: "button",
-              className: "ag-link-btn",
-              onClick: () => {
-                enBox.style.display = enBox.style.display === "none" ? "block" : "none";
-              },
+        const toggleEnBtn = el(
+          doc,
+          "button",
+          {
+            type: "button",
+            className: "ag-link-btn",
+            onClick: () => {
+              const hidden = enBox.style.display === "none";
+              enBox.style.display = hidden ? "block" : "none";
+              toggleEnBtn.textContent = hidden ? "收起原文" : "原文";
             },
-            "原文"
-          )
+          },
+          "原文"
         );
+        metaRow.appendChild(toggleEnBtn);
         metaRow.appendChild(
           el(
             doc,
@@ -648,12 +654,14 @@
             className: "ag-link-btn",
             onClick: async () => {
               saveOneBtn.disabled = true;
+              saveOneBtn.textContent = "保存中…";
               try {
                 await NS.NotesService.saveQATurnToNote(parentItem, turn, noteSel.value);
                 turn.savedToNote = true;
                 await NS.MemoryManager.saveChatHistory(paperKey, history);
                 saveOneBtn.textContent = "已存入笔记 ✓";
               } catch (err) {
+                saveOneBtn.textContent = "保存失败";
                 qaStatus.style.display = "block";
                 qaStatus.textContent = "保存笔记失败：" + (err && err.message ? err.message : String(err));
               } finally {
@@ -1223,8 +1231,20 @@
       const target = visible[visible.length - 1] || candidates[0];
       if (target && typeof target.click === "function") {
         target.click();
-        return true;
       }
+      // Also guarantee the accordion section itself is expanded if user previously collapsed it
+      const sections = Array.from(doc.querySelectorAll(`collapsible-section[data-pane="${PANE_ID}"]`));
+      for (const sec of sections) {
+        try {
+          if (sec.isCollapsed || sec.getAttribute("open") === "false") {
+            if (typeof sec.expand === "function") sec.expand();
+            else sec.setAttribute("open", "true");
+          }
+        } catch (_e2) {
+          // ignore
+        }
+      }
+      return Boolean(target);
     } catch (_e) {
       // non-fatal
     }

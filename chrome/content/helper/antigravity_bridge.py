@@ -1063,7 +1063,17 @@ def _run_agy_cli_chat(payload: dict[str, Any], agy_path: str) -> dict[str, Any]:
     """Invoke local Antigravity CLI (`agy`) via official `stream-json` stdin protocol (no CLI length limit!)."""
     system_prompt = (payload.get("systemPrompt") or "").strip()
     user_prompt = (payload.get("prompt") or "").strip()
-    model = (payload.get("model") or "").strip()
+    raw_model = (payload.get("model") or "").strip()
+    # Map legacy bare aliases (e.g. from v1.0.0 settings) to valid agy CLI model IDs
+    legacy_alias_map = {
+        "gemini-4-hydrogen": "gemini-4-hydrogen-medium",
+        "gemini-4-neon": "gemini-4-neon-high",
+        "gemini-4-carbon": "gemini-4-carbon-medium",
+        "pro": "gemini-4-neon-high",
+        "flash": "gemini-4-hydrogen-medium",
+        "flash_lite": "gemini-4-hydrogen-low",
+    }
+    model = legacy_alias_map.get(raw_model, raw_model)
     image_paths: list[str] = [p for p in (payload.get("imagePaths") or []) if p and Path(p).is_file()]
 
     parts: list[str] = []
