@@ -121,8 +121,8 @@ SKIP_SECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 HEADER_FOOTER_LINE_RE = re.compile(
     r"^(?:"
     r"(?:\d+\s*\|\s*)?(?:Nature|Science|Cell|Neuron|Nature\s+\w+|Cell\s+\w+|PNAS|eLife|PLOS\s+\w+)\s*\|.*"
-    r"|https?://doi\.org/\S+"
-    r"|doi:\s*10\.\d+/\S+"
+    r"|https?://doi\.org/\S+.*"
+    r"|doi:\s*10\.\d+/\S+.*"
     r"|(?:Received|Accepted|Published(?:\s+online)?|Revised)\s*:\s*\d+.*"
     r"|Check\s+for\s+updates"
     r"|©\s*(?:The\s+Author|20\d\d|19\d\d).*"

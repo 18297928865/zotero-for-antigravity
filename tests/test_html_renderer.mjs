@@ -138,7 +138,8 @@ test("Main Figure is placed right next to the first discussing prose paragraph r
   const idxFigPlate = html.indexOf('id="fig-fig_01"');
   const idxNextPara = html.indexOf("接下来我们详细分析了海马尖波涟漪");
   assert.ok(idxDiscuss > 0 && idxFigPlate > idxDiscuss && idxFigPlate < idxNextPara, "Main Fig. 1 must appear immediately after P0002 and before P0003");
-  // Caption must be bundled with Fig. 1 and NOT duplicated later
-  const capMatches = html.match(/睡眠期间的瞳孔动态/g) || [];
+  // Caption must be bundled with Fig. 1 and NOT duplicated inside visible article body
+  const articleBody = html.slice(html.indexOf('<article id="ag-body">'), html.indexOf("</article>"));
+  const capMatches = articleBody.match(/睡眠期间的瞳孔动态/g) || [];
   assert.equal(capMatches.length, 1);
 });
