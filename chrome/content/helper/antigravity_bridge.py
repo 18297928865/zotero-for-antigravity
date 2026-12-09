@@ -1,0 +1,1127 @@
+#!/usr/bin/env python3
+"""
+Zotero for Antigravity - Ephemeral On-Demand Python Bridge
+==========================================================
+Designed for ZERO idle memory footprint:
+- Invoked on-demand by Zotero via Subprocess.sys.mjs
+- Reads a single UTF-8 JSON request from stdin (or --input file)
+- Writes a single UTF-8 JSON response to stdout and exits immediately
+
+Subcommands:
+  health              Check Python, PyMuPDF, Pillow, agy CLI, google-antigravity SDK
+  parse-pdf           Holistic academic PDF text + 2-column reading order + verified figure extraction
+  antigravity-models  Discover available models from local agy CLI and/or google-antigravity SDK
+  antigravity-chat    Execute text/multimodal prompt via local agy CLI or google-antigravity SDK
+  compress-image      Compress/resize a note image to save Zotero storage & RAM
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+# Force UTF-8 stdio on Windows
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+
+# =============================================================================
+# Environment & Binary Discovery (Documented Paths Only)
+# =============================================================================
+
+
+def find_agy_binary(custom_path: str | None = None) -> str | None:
+    """Locate the official Antigravity CLI (`agy`) binary."""
+    if custom_path and Path(custom_path).is_file():
+        return str(Path(custom_path))
+
+    found = shutil.which("agy")
+    if found:
+        return found
+
+    home = Path.home()
+    local_app_data = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
+    candidates = [
+        local_app_data / "agy" / "bin" / "agy.exe",
+        local_app_data / "agy" / "bin" / "agy.cmd",
+        home / ".local" / "bin" / "agy.exe",
+        home / ".local" / "bin" / "agy.cmd",
+        home / ".local" / "bin" / "agy",
+        local_app_data / "antigravity-cli" / "agy.exe",
+        local_app_data / "antigravity-cli" / "bin" / "agy.exe",
+        local_app_data / "Programs" / "antigravity-cli" / "agy.exe",
+        home / ".gemini" / "antigravity-cli" / "bin" / "agy.exe",
+        Path(os.environ.get("APPDATA", home / "AppData" / "Roaming")) / "npm" / "agy.cmd",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def check_health(payload: dict[str, Any]) -> dict[str, Any]:
+    agy_path = find_agy_binary(payload.get("agyPath"))
+    has_fitz = (importlib.util.find_spec("pymupdf") is not None) or (importlib.util.find_spec("fitz") is not None)
+    has_pypdf = importlib.util.find_spec("pypdf") is not None
+    has_pil = importlib.util.find_spec("PIL") is not None
+    has_sdk = importlib.util.find_spec("google.antigravity") is not None
+
+    sdk_default_model = None
+    if has_sdk:
+        try:
+            import google.antigravity.models as ag_models
+
+            sdk_default_model = getattr(ag_models, "DEFAULT_MODEL", None)
+        except Exception:
+            sdk_default_model = None
+
+    return {
+        "ok": True,
+        "pythonVersion": sys.version.split()[0],
+        "pymupdfInstalled": has_fitz,
+        "pypdfInstalled": has_pypdf,
+        "pillowInstalled": has_pil,
+        "agyInstalled": bool(agy_path),
+        "agyPath": agy_path or "",
+        "sdkInstalled": has_sdk,
+        "sdkDefaultModel": sdk_default_model,
+        "hasGeminiApiKeyEnv": bool(os.environ.get("GEMINI_API_KEY")),
+        "recommendedAntigravityMode": "cli" if agy_path else ("sdk" if has_sdk else "api"),
+    }
+
+
+# =============================================================================
+# Holistic Academic PDF Parser & Verified Figure Extractor
+# =============================================================================
+
+SKIP_SECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("references", re.compile(r"^\s*(?:\d+\.?\s+)?(references|bibliography|literature\s+cited|works\s+cited|参考文献)\s*$", re.I)),
+    ("acknowledgments", re.compile(r"^\s*(?:\d+\.?\s+)?(acknowledg?ments?|致谢|鸣谢)\s*$", re.I)),
+    ("author_contributions", re.compile(r"^\s*(?:\d+\.?\s+)?(author\s+contributions?|contributions?|credit\s+authorship.*|作者贡献)\s*$", re.I)),
+    ("funding", re.compile(r"^\s*(?:\d+\.?\s+)?(funding|financial\s+support|grant\s+support|sources?\s+of\s+funding|经费.*|基金.*)\s*$", re.I)),
+    ("competing_interests", re.compile(r"^\s*(?:\d+\.?\s+)?(competing\s+interests?|conflicts?\s+of\s+interest|declaration\s+of\s+(?:competing\s+)?interests?|disclosure\s+statement|利益冲突)\s*$", re.I)),
+]
+
+# Complete figure caption regex: captures Extended Data Fig./Figure N, Supplementary Fig./Figure N, Figure/Fig. N
+# Deliberately excludes "Table N"
+FIGURE_CAPTION_RE = re.compile(
+    r"^\s*((?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?(?:Figure|Fig\.?)\s+[S]?\d+[A-Za-z]?)\s*[\.:\|\-\u2013\u2014]?\s*(.*)",
+    re.I | re.S,
+)
+
+SECTION_HEADING_RE = re.compile(
+    r"^(?:(?:\d+(?:\.\d+)*|[IVX]+)\.?\s+)?("
+    r"Abstract|Introduction|Background|Results?|Discussion|Conclusion[s]?|"
+    r"Methods?|Materials?\s+and\s+Methods?|Experimental\s+Procedures?|"
+    r"STAR\s+Methods?|Key\s+Resources\s+Table|Data\s+Availability|"
+    r"Code\s+Availability|Supplementary\s+Information|Extended\s+Data|"
+    r"References?|Bibliography|Acknowledg?ments?|Author\s+Contributions?|"
+    r"Funding|Competing\s+Interests?|Conflicts?\s+of\s+Interest|"
+    r"Declaration\s+of\s+(?:Competing\s+)?Interests?"
+    r")\b",
+    re.I,
+)
+
+
+def _normalize_text(raw: str) -> str:
+    """Clean hyphenated line breaks and excess whitespace while preserving paragraph structure."""
+    if not raw:
+        return ""
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    # Rejoin soft hyphenation across line breaks (e.g., "neuro-\nplasticity" -> "neuroplasticity")
+    text = re.sub(r"([A-Za-z])-\n([a-z])", r"\1\2", text)
+    # Collapse single line wraps inside a block into spaces
+    text = re.sub(r"[ \t]*\n[ \t]*", " ", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()
+
+
+def _detect_skip_category(heading_text: str) -> str | None:
+    clean = heading_text.strip()
+    if len(clean) > 120:
+        return None
+    for cat, pat in SKIP_SECTION_PATTERNS:
+        if pat.match(clean):
+            return cat
+    return None
+
+
+def _sort_blocks_reading_order(blocks: list[dict[str, Any]], page_width: float, page_height: float) -> list[dict[str, Any]]:
+    """Sort PDF text blocks in true 2-column academic reading order (top span -> left col -> right col -> bottom span)."""
+    mid_x = page_width * 0.5
+    header_limit = page_height * 0.055
+    footer_limit = page_height * 0.945
+
+    filtered: list[dict[str, Any]] = []
+    for b in blocks:
+        x0, y0, x1, y1 = b["bbox"]
+        text = b["text"].strip()
+        if not text:
+            continue
+        # Drop tiny running page numbers in extreme top/bottom margins
+        if (y1 <= header_limit or y0 >= footer_limit) and len(text) <= 85:
+            if re.match(r"^[\d\s\-–—|/]+$", text) or len(text) < 40:
+                continue
+        filtered.append(b)
+
+    if not filtered:
+        return []
+
+    # Check if page actually has two-column layout
+    left_narrow = [b for b in filtered if b["bbox"][2] <= mid_x + page_width * 0.04 and (b["bbox"][2] - b["bbox"][0]) < page_width * 0.55]
+    right_narrow = [b for b in filtered if b["bbox"][0] >= mid_x - page_width * 0.04 and (b["bbox"][2] - b["bbox"][0]) < page_width * 0.55]
+
+    is_two_column = len(left_narrow) >= 2 and len(right_narrow) >= 2
+    if not is_two_column:
+        return sorted(filtered, key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+
+    # Partition into: top full-width banners, left column, right column, bottom full-width blocks
+    top_wide: list[dict[str, Any]] = []
+    left_col: list[dict[str, Any]] = []
+    right_col: list[dict[str, Any]] = []
+    bottom_wide: list[dict[str, Any]] = []
+
+    col_top_y = min(b["bbox"][1] for b in (left_narrow + right_narrow))
+    col_bot_y = max(b["bbox"][3] for b in (left_narrow + right_narrow))
+
+    for b in filtered:
+        x0, y0, x1, y1 = b["bbox"]
+        width = x1 - x0
+        is_wide = width >= page_width * 0.55 and x0 < mid_x < x1
+        if is_wide:
+            if y1 <= col_top_y + 20:
+                top_wide.append(b)
+            elif y0 >= col_bot_y - 20:
+                bottom_wide.append(b)
+            else:
+                # Mid-page spanning caption/figure header: put near top or bottom by vertical position
+                if y0 < page_height * 0.45:
+                    top_wide.append(b)
+                else:
+                    bottom_wide.append(b)
+        else:
+            cx = (x0 + x1) * 0.5
+            if cx <= mid_x:
+                left_col.append(b)
+            else:
+                right_col.append(b)
+
+    top_wide.sort(key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+    left_col.sort(key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+    right_col.sort(key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+    bottom_wide.sort(key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+
+    return top_wide + left_col + right_col + bottom_wide
+
+
+def _collect_graphic_rects(page: Any, fitz_mod: Any) -> list[Any]:
+    """Collect real graphic bounding boxes (raster images + substantial vector drawings) on a page."""
+    rects: list[Any] = []
+    page_rect = page.rect
+    min_dim = 32.0
+
+    # 1. Raster images
+    try:
+        for img_info in page.get_image_info(xrefs=True):
+            bbox = img_info.get("bbox")
+            if not bbox:
+                continue
+            r = fitz_mod.Rect(bbox) & page_rect
+            if r.width >= min_dim and r.height >= min_dim:
+                # Ignore full-page decorative backgrounds (>96% area)
+                if (r.width * r.height) < (page_rect.width * page_rect.height * 0.96):
+                    rects.append(r)
+    except Exception:
+        pass
+
+    # 2. Vector drawings clustered into regions (charts, plots, pathways)
+    try:
+        drawings = page.get_drawings()
+        total_items = sum(len(d.get("items") or []) for d in drawings) if drawings else 0
+        if drawings and (len(drawings) >= 3 or total_items >= 4):
+            # Group drawings by proximity, ignoring tiny 1px borders or full-page frames
+            d_rects: list[Any] = []
+            for d in drawings:
+                r = d.get("rect")
+                if not r:
+                    continue
+                r = fitz_mod.Rect(r) & page_rect
+                if r.is_empty:
+                    continue
+                if r.width > page_rect.width * 0.95 and r.height > page_rect.height * 0.92:
+                    continue
+                if r.width < 2 and r.height < 2:
+                    continue
+                d_rects.append(r)
+
+            # Merge overlapping / nearby vector rects (within 24pt)
+            merged: list[Any] = []
+            for r in d_rects:
+                expanded = fitz_mod.Rect(r.x0 - 20, r.y0 - 20, r.x1 + 20, r.y1 + 20)
+                hit_idx = -1
+                for idx, m in enumerate(merged):
+                    if m.intersects(expanded):
+                        merged[idx] = m | r
+                        hit_idx = idx
+                        break
+                if hit_idx == -1:
+                    merged.append(fitz_mod.Rect(r))
+
+            # Second pass merge
+            changed = True
+            while changed:
+                changed = False
+                out: list[Any] = []
+                for m in merged:
+                    exp = fitz_mod.Rect(m.x0 - 16, m.y0 - 16, m.x1 + 16, m.y1 + 16)
+                    placed = False
+                    for idx, o in enumerate(out):
+                        if o.intersects(exp):
+                            out[idx] = o | m
+                            placed = True
+                            changed = True
+                            break
+                    if not placed:
+                        out.append(m)
+                merged = out
+
+            for m in merged:
+                if m.width >= 70 and m.height >= 55:
+                    rects.append(m)
+    except Exception:
+        pass
+
+    # Merge overlapping raster+vector boxes
+    final_rects: list[Any] = []
+    for r in rects:
+        exp = fitz_mod.Rect(r.x0 - 14, r.y0 - 14, r.x1 + 14, r.y1 + 14)
+        merged_flag = False
+        for idx, f in enumerate(final_rects):
+            if f.intersects(exp):
+                final_rects[idx] = f | r
+                merged_flag = True
+                break
+        if not merged_flag:
+            final_rects.append(fitz_mod.Rect(r))
+    return final_rects
+
+
+def _crop_and_save_figure(
+    page: Any,
+    clip_rect: Any,
+    out_path: Path,
+    dpi: int = 150,
+    max_width: int = 1280,
+    fitz_mod: Any = None,
+) -> tuple[int, int] | None:
+    """Render a verified figure region cleanly with memory-safe bounds."""
+    scale = dpi / 72.0
+    if clip_rect.width * scale > max_width:
+        scale = max_width / max(clip_rect.width, 1.0)
+    mat = fitz_mod.Matrix(scale, scale)
+    pix = None
+    try:
+        pix = page.get_pixmap(matrix=mat, clip=clip_rect, alpha=False)
+        if pix.width < 40 or pix.height < 40:
+            return None
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        # Prefer WebP via Pillow for 40-70% smaller footprint if available, else PNG
+        if out_path.suffix.lower() == ".webp" and importlib.util.find_spec("PIL") is not None:
+            from PIL import Image
+
+            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            img.save(str(out_path), format="WEBP", quality=82, method=4)
+            w, h = img.size
+            img.close()
+            return (w, h)
+        else:
+            pix.save(str(out_path))
+            return (pix.width, pix.height)
+    finally:
+        pix = None
+
+
+def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
+    pdf_path = payload.get("pdfPath")
+    if not pdf_path or not Path(pdf_path).is_file():
+        return {"ok": False, "error": f"PDF file not found: {pdf_path}"}
+
+    output_dir = Path(payload.get("outputDir") or tempfile.mkdtemp(prefix="zotero_ag_"))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    figures_dir = output_dir / "figures"
+
+    extract_figures = bool(payload.get("extractFigures", True))
+    figure_dpi = int(payload.get("figureDpi", 150))
+    skip_refs = bool(payload.get("skipReferences", True))
+    skip_backmatter = bool(payload.get("skipBackmatter", True))
+
+    if importlib.util.find_spec("pymupdf") is None and importlib.util.find_spec("fitz") is None:
+        return _parse_pdf_fallback_pypdf(pdf_path, skip_refs=skip_refs, skip_backmatter=skip_backmatter)
+
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        import fitz
+
+    doc = fitz.open(pdf_path)
+    try:
+        page_count = len(doc)
+        paragraphs: list[dict[str, Any]] = []
+        figures: list[dict[str, Any]] = []
+        skipped_sections: list[dict[str, Any]] = []
+        seen_fig_labels: set[str] = set()
+
+        current_section = "Front Matter"
+        skip_mode_category: str | None = None
+        para_counter = 0
+
+        # Track previous page graphics for cross-page figure plates (plate on page N, caption on page N+1)
+        prev_page_graphics: list[Any] = []
+        prev_page_index: int = -1
+        prev_page_text_len: int = 0
+
+        for page_idx in range(page_count):
+            page = doc[page_idx]
+            page_num = page_idx + 1
+            pw, ph = page.rect.width, page.rect.height
+
+            # Extract text blocks with font metadata
+            raw_dict = page.get_text("dict", flags=fitz.TEXT_DEHYPHENATE | fitz.TEXT_PRESERVE_WHITESPACE)
+            page_blocks: list[dict[str, Any]] = []
+            font_sizes: list[float] = []
+
+            for blk in raw_dict.get("blocks", []):
+                if blk.get("type") != 0:
+                    continue
+                lines_text: list[str] = []
+                max_font = 0.0
+                is_bold = False
+                for line in blk.get("lines", []):
+                    spans = line.get("spans", [])
+                    line_str = "".join(s.get("text", "") for s in spans)
+                    for s in spans:
+                        sz = float(s.get("size", 0.0))
+                        if sz > 0:
+                            font_sizes.append(sz)
+                            if sz > max_font:
+                                max_font = sz
+                        flags = int(s.get("flags", 0))
+                        if flags & 16:  # bold flag in PyMuPDF
+                            is_bold = True
+                    lines_text.append(line_str)
+                cleaned = _normalize_text("\n".join(lines_text))
+                if not cleaned:
+                    continue
+                page_blocks.append(
+                    {
+                        "bbox": tuple(blk["bbox"]),
+                        "text": cleaned,
+                        "maxFont": max_font,
+                        "isBold": is_bold,
+                    }
+                )
+
+            median_font = sorted(font_sizes)[len(font_sizes) // 2] if font_sizes else 10.0
+            ordered_blocks = _sort_blocks_reading_order(page_blocks, pw, ph)
+            page_graphics = _collect_graphic_rects(page, fitz) if extract_figures else []
+            page_total_chars = sum(len(b["text"]) for b in ordered_blocks)
+
+            for blk in ordered_blocks:
+                text = blk["text"]
+                bbox = blk["bbox"]
+
+                # Check if this block starts a skippable section (References / Ack / Funding / Competing Interests)
+                skip_cat = _detect_skip_category(text)
+                if skip_cat:
+                    should_skip = (skip_cat == "references" and skip_refs) or (
+                        skip_cat != "references" and skip_backmatter
+                    )
+                    if should_skip:
+                        skip_mode_category = skip_cat
+                        skipped_sections.append({"category": skip_cat, "heading": text, "page": page_num})
+                        continue
+                    else:
+                        skip_mode_category = None
+
+                # If currently skipping References, allow resuming if Supplementary/Extended Data appears later
+                if skip_mode_category is not None:
+                    if re.match(r"^\s*(Extended\s+Data|Supplementary\s+(?:Information|Figures?|Methods?))", text, re.I) and len(text) < 100:
+                        skip_mode_category = None
+                    elif FIGURE_CAPTION_RE.match(text) and re.search(r"(?:Extended\s+Data|Supplementary)", text, re.I):
+                        # Keep Extended Data / Supplementary figure captions even if placed after References!
+                        skip_mode_category = None
+                    else:
+                        continue
+
+                # Determine if heading
+                is_heading = False
+                if len(text) <= 130 and not text.endswith("."):
+                    if blk["maxFont"] >= median_font * 1.15 or (blk["isBold"] and SECTION_HEADING_RE.match(text)):
+                        is_heading = True
+                        current_section = text
+
+                # Determine if figure caption (explicitly NOT Table)
+                fig_match = FIGURE_CAPTION_RE.match(text)
+                is_caption = False
+                fig_label = None
+                if fig_match and not re.match(r"^\s*(?:Extended\s+Data\s+|Supplementary\s+)?Table\s+\d+", text, re.I):
+                    # Verify it looks like an actual caption (not an inline sentence starting with "Figure 1 shows...")
+                    candidate_label = re.sub(r"\s+", " ", fig_match.group(1)).strip()
+                    rest = fig_match.group(2).strip()
+                    if (
+                        blk["isBold"]
+                        or re.match(r"^\s*(?:Extended\s+Data\s+|Supplementary\s+)?(?:Figure|Fig\.?)\s+[S]?\d+\s*[\.:\|\-\u2013\u2014]", text, re.I)
+                        or (len(rest) > 20 and not re.match(r"^(?:shows|illustrates|demonstrates|depicts|presents|summarizes|compares)\b", rest, re.I))
+                    ):
+                        is_caption = True
+                        fig_label = candidate_label
+
+                para_counter += 1
+                pid = f"P{para_counter:04d}"
+                paragraphs.append(
+                    {
+                        "id": pid,
+                        "page": page_num,
+                        "section": current_section,
+                        "isHeading": is_heading,
+                        "isCaption": is_caption,
+                        "figureLabel": fig_label,
+                        "text": text,
+                    }
+                )
+
+                # Extract verified figure image when encountering a figure caption
+                if extract_figures and is_caption and fig_label:
+                    norm_label = re.sub(r"\s+", " ", fig_label.lower()).replace("fig.", "figure").replace("fig ", "figure ")
+                    if norm_label not in seen_fig_labels:
+                        seen_fig_labels.add(norm_label)
+                        cap_rect = fitz.Rect(bbox)
+
+                        # Look for graphics on current page above or beside caption
+                        candidate_rects = [
+                            r
+                            for r in page_graphics
+                            if r.y1 <= cap_rect.y0 + 35 or (abs(r.y0 - cap_rect.y0) < 220 and not r.intersects(cap_rect))
+                        ]
+                        target_page = page
+                        target_page_num = page_num
+                        clip_rect = None
+
+                        if candidate_rects:
+                            clip_rect = fitz.Rect(candidate_rects[0])
+                            for r in candidate_rects[1:]:
+                                clip_rect |= r
+                            # Pad slightly without intruding into caption
+                            clip_rect = fitz.Rect(
+                                max(0, clip_rect.x0 - 8),
+                                max(0, clip_rect.y0 - 8),
+                                min(pw, clip_rect.x1 + 8),
+                                min(ph, min(clip_rect.y1 + 8, cap_rect.y0 - 2) if clip_rect.y1 <= cap_rect.y0 + 10 else clip_rect.y1 + 8),
+                            )
+                        elif prev_page_index == page_idx - 1 and prev_page_graphics and prev_page_text_len < 650:
+                            # Cross-page figure plate: full plate on previous page, caption at top of current page
+                            target_page = doc[prev_page_index]
+                            target_page_num = prev_page_index + 1
+                            clip_rect = fitz.Rect(prev_page_graphics[0])
+                            for r in prev_page_graphics[1:]:
+                                clip_rect |= r
+                            clip_rect = fitz.Rect(
+                                max(0, clip_rect.x0 - 8),
+                                max(0, clip_rect.y0 - 8),
+                                min(target_page.rect.width, clip_rect.x1 + 8),
+                                min(target_page.rect.height, clip_rect.y1 + 8),
+                            )
+
+                        if clip_rect is not None and clip_rect.width >= 60 and clip_rect.height >= 50:
+                            safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", fig_label).strip("_")
+                            ext = ".webp" if importlib.util.find_spec("PIL") is not None else ".png"
+                            img_path = figures_dir / f"{safe_name}_p{target_page_num}{ext}"
+                            dims = _crop_and_save_figure(
+                                target_page,
+                                clip_rect,
+                                img_path,
+                                dpi=figure_dpi,
+                                max_width=1280,
+                                fitz_mod=fitz,
+                            )
+                            if dims:
+                                figures.append(
+                                    {
+                                        "id": f"FIG_{len(figures) + 1:02d}",
+                                        "label": fig_label,
+                                        "caption": text,
+                                        "page": target_page_num,
+                                        "captionPage": page_num,
+                                        "afterParagraphId": pid,
+                                        "imagePath": str(img_path),
+                                        "width": dims[0],
+                                        "height": dims[1],
+                                    }
+                                )
+
+            prev_page_graphics = page_graphics
+            prev_page_index = page_idx
+            prev_page_text_len = page_total_chars
+
+            # Periodic GC on large PDFs to keep peak RAM low
+            if page_idx % 8 == 7:
+                gc.collect()
+
+        title = (doc.metadata or {}).get("title") or ""
+        if not title and paragraphs:
+            title = paragraphs[0]["text"][:160]
+
+        total_chars = sum(len(p["text"]) for p in paragraphs)
+        return {
+            "ok": True,
+            "parser": "pymupdf",
+            "title": title,
+            "pageCount": page_count,
+            "paragraphCount": len(paragraphs),
+            "totalChars": total_chars,
+            "paragraphs": paragraphs,
+            "figures": figures,
+            "skippedSections": skipped_sections,
+        }
+    finally:
+        doc.close()
+        gc.collect()
+
+
+def _parse_pdf_fallback_pypdf(pdf_path: str, skip_refs: bool = True, skip_backmatter: bool = True) -> dict[str, Any]:
+    """Text-only fallback when PyMuPDF is unavailable."""
+    if importlib.util.find_spec("pypdf") is None:
+        return {
+            "ok": False,
+            "error": "Neither PyMuPDF (fitz) nor pypdf is installed. Run: pip install pymupdf pillow",
+        }
+    from pypdf import PdfReader
+
+    reader = PdfReader(pdf_path)
+    paragraphs: list[dict[str, Any]] = []
+    skipped_sections: list[dict[str, Any]] = []
+    skip_mode: str | None = None
+    para_counter = 0
+
+    for idx, page in enumerate(reader.pages):
+        raw = page.extract_text() or ""
+        chunks = [c.strip() for c in re.split(r"\n{2,}", raw) if c.strip()]
+        for c in chunks:
+            cleaned = _normalize_text(c)
+            if not cleaned:
+                continue
+            cat = _detect_skip_category(cleaned)
+            if cat and ((cat == "references" and skip_refs) or (cat != "references" and skip_backmatter)):
+                skip_mode = cat
+                skipped_sections.append({"category": cat, "heading": cleaned, "page": idx + 1})
+                continue
+            if skip_mode:
+                continue
+            para_counter += 1
+            paragraphs.append(
+                {
+                    "id": f"P{para_counter:04d}",
+                    "page": idx + 1,
+                    "section": "Body",
+                    "isHeading": len(cleaned) < 100 and not cleaned.endswith("."),
+                    "isCaption": bool(FIGURE_CAPTION_RE.match(cleaned)),
+                    "figureLabel": FIGURE_CAPTION_RE.match(cleaned).group(1) if FIGURE_CAPTION_RE.match(cleaned) else None,
+                    "text": cleaned,
+                }
+            )
+    return {
+        "ok": True,
+        "parser": "pypdf",
+        "title": (reader.metadata.title if reader.metadata and reader.metadata.title else ""),
+        "pageCount": len(reader.pages),
+        "paragraphCount": len(paragraphs),
+        "totalChars": sum(len(p["text"]) for p in paragraphs),
+        "paragraphs": paragraphs,
+        "figures": [],
+        "skippedSections": skipped_sections,
+    }
+
+
+# =============================================================================
+# Local Antigravity Models & Chat Execution (Official CLI + Official SDK)
+# =============================================================================
+
+
+def _parse_agy_models_output(raw: str) -> list[dict[str, Any]]:
+    """Parse output from `agy models` (JSON or plain-text table/list)."""
+    models: list[dict[str, Any]] = []
+    text = raw.strip()
+    if not text:
+        return models
+
+    # Try JSON first
+    try:
+        parsed = json.loads(text)
+        items = parsed if isinstance(parsed, list) else parsed.get("models", [])
+        for item in items:
+            if isinstance(item, str):
+                models.append({"id": item, "name": item, "source": "agy-cli", "vision": True})
+            elif isinstance(item, dict):
+                mid = item.get("id") or item.get("name") or item.get("model")
+                if mid:
+                    models.append(
+                        {
+                            "id": str(mid),
+                            "name": str(item.get("displayName") or item.get("label") or mid),
+                            "source": "agy-cli",
+                            "vision": True,
+                        }
+                    )
+        if models:
+            return models
+    except Exception:
+        pass
+
+    # Fallback: parse text lines (e.g., "  gemini-4-hydrogen   Gemini 4 Hydrogen")
+    seen: set[str] = set()
+    for line in text.splitlines():
+        clean = line.strip()
+        if not clean or clean.startswith(("-", "=", "#", "MODEL", "Available", "Usage")):
+            continue
+        clean = re.sub(r"^[\*\•\-\u2022\✓✔→>]+\s*", "", clean)
+        tokens = re.split(r"\s{2,}|\t|\s+\|\s+", clean)
+        mid = tokens[0].split()[0].strip()
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{1,80}$", mid):
+            continue
+        if mid.lower() in {"name", "id", "provider", "default", "status", "model"}:
+            continue
+        if mid not in seen:
+            seen.add(mid)
+            label = tokens[1].strip() if len(tokens) > 1 and tokens[1].strip() else mid
+            models.append({"id": mid, "name": label, "source": "agy-cli", "vision": True})
+    return models
+
+
+def discover_antigravity_models(payload: dict[str, Any]) -> dict[str, Any]:
+    """Discover available local Antigravity models via `agy models` and/or `google-antigravity` SDK."""
+    discovered: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    notes: list[str] = []
+
+    def add_model(mid: str, name: str, source: str, vision: bool = True) -> None:
+        if mid and mid not in seen_ids:
+            seen_ids.add(mid)
+            discovered.append({"id": mid, "name": name, "source": source, "vision": vision})
+
+    # 1. Try official `agy models` CLI (outputs tab-separated `<id>\t<displayName>` lines)
+    agy_path = find_agy_binary(payload.get("agyPath"))
+    if agy_path:
+        try:
+            proc = subprocess.run(
+                [agy_path, "models"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = _parse_agy_models_output(proc.stdout)
+                for m in parsed:
+                    add_model(m["id"], m["name"], "agy-cli", m.get("vision", True))
+                if parsed:
+                    notes.append(f"Loaded {len(parsed)} models from agy CLI")
+        except Exception as exc:
+            notes.append(f"agy models error: {exc}")
+
+    # 2. Check installed `google.antigravity` Python SDK defaults
+    if importlib.util.find_spec("google.antigravity") is not None:
+        try:
+            import google.antigravity.models as ag_models
+
+            default_m = getattr(ag_models, "DEFAULT_MODEL", None)
+            if default_m:
+                add_model(default_m, f"{default_m} (Antigravity SDK Default)", "antigravity-sdk", True)
+        except Exception as exc:
+            notes.append(f"SDK inspect note: {exc}")
+
+    # 3. If user configured a Gemini API key (or env GEMINI_API_KEY) for Antigravity SDK, fetch live Gemini models
+    api_key = payload.get("apiKey") or os.environ.get("GEMINI_API_KEY")
+    if api_key:
+        try:
+            import urllib.request
+
+            url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+            req = urllib.request.Request(url, headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                for m in data.get("models", []):
+                    methods = m.get("supportedGenerationMethods") or []
+                    if "generateContent" not in methods:
+                        continue
+                    raw_name = m.get("name", "")
+                    mid = raw_name.replace("models/", "", 1)
+                    display = m.get("displayName") or mid
+                    add_model(mid, display, "gemini-sdk-api", True)
+                notes.append("Fetched live Gemini models for Antigravity SDK")
+        except Exception as exc:
+            notes.append(f"Gemini model list note: {exc}")
+
+    # 4. If user configured LocalOpenAI endpoint for Antigravity SDK (e.g., Ollama / LM Studio)
+    local_openai_url = (payload.get("localOpenaiUrl") or "").strip().rstrip("/")
+    if local_openai_url:
+        try:
+            import urllib.request
+
+            url = f"{local_openai_url}/models"
+            req = urllib.request.Request(url, headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                for m in data.get("data", []):
+                    mid = m.get("id")
+                    if mid:
+                        add_model(mid, f"{mid} (Local OpenAI)", "antigravity-local-openai", True)
+        except Exception as exc:
+            notes.append(f"Local OpenAI model list note: {exc}")
+
+    # 5. Built-in official Antigravity tier aliases / known baseline if offline or before agy install
+    if not discovered:
+        for mid, label in [
+            ("gemini-4-hydrogen", "Gemini 4 Hydrogen (Antigravity Default)"),
+            ("pro", "Antigravity Pro (Tier Alias)"),
+            ("flash", "Antigravity Flash (Tier Alias)"),
+            ("flash_lite", "Antigravity Flash Lite (Tier Alias)"),
+        ]:
+            add_model(mid, label, "antigravity-builtin", True)
+
+    return {
+        "ok": True,
+        "agyInstalled": bool(agy_path),
+        "agyPath": agy_path or "",
+        "sdkInstalled": importlib.util.find_spec("google.antigravity") is not None,
+        "models": discovered,
+        "notes": notes,
+    }
+
+
+def _run_agy_cli_chat(payload: dict[str, Any], agy_path: str) -> dict[str, Any]:
+    """Invoke local Antigravity CLI (`agy`) via official `stream-json` stdin protocol (no CLI length limit!)."""
+    system_prompt = (payload.get("systemPrompt") or "").strip()
+    user_prompt = (payload.get("prompt") or "").strip()
+    model = (payload.get("model") or "").strip()
+    image_paths: list[str] = [p for p in (payload.get("imagePaths") or []) if p and Path(p).is_file()]
+
+    parts: list[str] = []
+    if system_prompt:
+        parts.append(f"[System Instructions]\n{system_prompt}\n")
+    if image_paths:
+        refs = "\n".join(f"@{p}" for p in image_paths)
+        parts.append(f"[Attached Images - inspect these files directly]\n{refs}\n")
+    parts.append(user_prompt)
+    combined_prompt = "\n".join(parts)
+
+    cmd = [
+        agy_path,
+        "--disable-slash-commands",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+    ]
+    if model and model not in ("auto", "default"):
+        cmd.extend(["--model", model])
+
+    # Grant read access to directories containing attached figures/images
+    seen_dirs: set[str] = set()
+    for img_path in image_paths:
+        parent_dir = str(Path(img_path).resolve().parent)
+        if parent_dir not in seen_dirs:
+            seen_dirs.add(parent_dir)
+            cmd.extend(["--add-dir", parent_dir])
+
+    ndjson_input = json.dumps(
+        {"event": "user", "message": {"content": combined_prompt}},
+        ensure_ascii=False,
+    ) + "\n"
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=ndjson_input,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=int(payload.get("timeoutSec", 360)),
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "本机 Antigravity CLI (agy) 响应超时。"}
+    except Exception as exc:
+        return {"ok": False, "error": f"启动本机 Antigravity CLI 失败：{exc}"}
+
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+
+    # Parse NDJSON stream events to extract final result or streamed text deltas
+    final_response = ""
+    streamed_deltas: list[str] = []
+    stream_error = ""
+    actual_model = model or "agy-default"
+
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            evt = json.loads(line)
+        except Exception:
+            continue
+        etype = evt.get("event")
+        if etype == "init" and isinstance(evt.get("init"), dict):
+            actual_model = evt["init"].get("model") or actual_model
+        elif etype == "step_update" and isinstance(evt.get("step_update"), dict):
+            delta = evt["step_update"].get("text_delta")
+            if delta:
+                streamed_deltas.append(str(delta))
+        elif etype == "result" and isinstance(evt.get("result"), dict):
+            res_obj = evt["result"]
+            if res_obj.get("status") == "ERROR" or res_obj.get("error"):
+                stream_error = str(res_obj.get("error") or "Antigravity CLI returned ERROR status")
+            if res_obj.get("response"):
+                final_response = str(res_obj["response"]).strip()
+
+    if final_response:
+        return {
+            "ok": True,
+            "text": final_response,
+            "model": actual_model,
+            "backend": "agy-cli",
+        }
+    if streamed_deltas and not stream_error:
+        return {
+            "ok": True,
+            "text": "".join(streamed_deltas).strip(),
+            "model": actual_model,
+            "backend": "agy-cli",
+        }
+
+    return {
+        "ok": False,
+        "error": stream_error or f"Antigravity CLI 退出码 {proc.returncode}：{stderr or stdout[:400]}",
+    }
+
+
+async def _run_sdk_chat_async(payload: dict[str, Any]) -> dict[str, Any]:
+    """Invoke the official `google-antigravity` Python SDK."""
+    from google.antigravity import Agent, CapabilitiesConfig, Image, LocalAgentConfig, LocalOpenAIAgentConfig
+
+    system_prompt = (payload.get("systemPrompt") or "").strip() or None
+    user_prompt = (payload.get("prompt") or "").strip()
+    model = (payload.get("model") or "").strip() or None
+    api_key = (payload.get("apiKey") or "").strip() or os.environ.get("GEMINI_API_KEY") or None
+    local_openai_url = (payload.get("localOpenaiUrl") or "").strip() or None
+    vertex = bool(payload.get("vertex", False))
+    project = (payload.get("vertexProject") or "").strip() or None
+    location = (payload.get("vertexLocation") or "").strip() or None
+    image_paths: list[str] = [p for p in (payload.get("imagePaths") or []) if p and Path(p).is_file()]
+
+    # Build multimodal prompt items
+    prompt_items: Any
+    if image_paths:
+        items: list[Any] = [user_prompt]
+        for img_path in image_paths:
+            items.append(Image.from_file(img_path))
+        prompt_items = items
+    else:
+        prompt_items = user_prompt
+
+    # Disable filesystem/shell tools for pure academic translation & Q&A safety + speed
+    caps = CapabilitiesConfig()
+
+    if local_openai_url:
+        config = LocalOpenAIAgentConfig(
+            base_url=local_openai_url,
+            model=model,
+            system_instructions=system_prompt,
+            capabilities=caps,
+        )
+    else:
+        kwargs: dict[str, Any] = {
+            "system_instructions": system_prompt,
+            "capabilities": caps,
+        }
+        if model and model not in ("auto", "default"):
+            kwargs["model"] = model
+        if vertex:
+            kwargs["vertex"] = True
+            if project:
+                kwargs["project"] = project
+            if location:
+                kwargs["location"] = location
+        if api_key:
+            kwargs["api_key"] = api_key
+        config = LocalAgentConfig(**kwargs)
+
+    chunks: list[str] = []
+    async with Agent(config) as agent:
+        response = await agent.chat(prompt_items)
+        async for token in response:
+            chunks.append(str(token))
+
+    return {
+        "ok": True,
+        "text": "".join(chunks).strip(),
+        "model": model or "antigravity-sdk-default",
+        "backend": "antigravity-sdk",
+    }
+
+
+def run_antigravity_chat(payload: dict[str, Any]) -> dict[str, Any]:
+    mode = (payload.get("antigravityMode") or "auto").lower()
+    agy_path = find_agy_binary(payload.get("agyPath"))
+    has_sdk = importlib.util.find_spec("google.antigravity") is not None
+
+    if mode == "cli":
+        if not agy_path:
+            return {
+                "ok": False,
+                "error": (
+                    "未检测到本机 Antigravity CLI (`agy`)。\n"
+                    "请在 PowerShell 运行官方安装命令：\n"
+                    "  irm https://antigravity.google/cli/install.ps1 | iex\n"
+                    "然后运行 `agy` 登录您的 Google 账号，或在插件设置中切换为 Antigravity SDK / 其他 AI API。"
+                ),
+            }
+        return _run_agy_cli_chat(payload, agy_path)
+
+    if mode == "sdk":
+        if not has_sdk:
+            return {
+                "ok": False,
+                "error": "Python 环境未安装 google-antigravity SDK。请运行：pip install google-antigravity",
+            }
+        try:
+            return asyncio.run(_run_sdk_chat_async(payload))
+        except Exception as exc:
+            return {"ok": False, "error": f"Antigravity SDK 调用失败：{exc}"}
+
+    # Auto mode: prefer agy CLI (supports local OAuth without API key), then SDK
+    if agy_path:
+        res = _run_agy_cli_chat(payload, agy_path)
+        if res.get("ok"):
+            return res
+        if not has_sdk:
+            return res
+
+    if has_sdk:
+        try:
+            return asyncio.run(_run_sdk_chat_async(payload))
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": (
+                    f"本机 Antigravity SDK 调用失败：{exc}\n"
+                    "提示：如果您想直接使用本机 Antigravity 登录态免 API Key 调用，请在 PowerShell 安装官方 CLI："
+                    "`irm https://antigravity.google/cli/install.ps1 | iex` 并执行 `agy` 登录；"
+                    "或者在设置中填写 GEMINI_API_KEY / 本地 OpenAI 地址 / 其他 AI API。"
+                ),
+            }
+
+    return {
+        "ok": False,
+        "error": (
+            "未检测到可用的本机 Antigravity CLI (`agy`) 或 `google-antigravity` Python SDK。"
+            "请安装其一，或在插件设置中切换到其他 AI API。"
+        ),
+    }
+
+
+# =============================================================================
+# Memory-Friendly Image Compression Helper (for Image Notes)
+# =============================================================================
+
+
+def compress_image(payload: dict[str, Any]) -> dict[str, Any]:
+    src_path = payload.get("inputPath")
+    out_path = payload.get("outputPath")
+    max_dim = int(payload.get("maxDim", 1600))
+    if not src_path or not Path(src_path).is_file():
+        return {"ok": False, "error": f"Image not found: {src_path}"}
+    if not out_path:
+        return {"ok": False, "error": "outputPath is required"}
+
+    if importlib.util.find_spec("PIL") is None:
+        shutil.copy2(src_path, out_path)
+        return {"ok": True, "outputPath": out_path, "compressed": False}
+
+    from PIL import Image
+
+    with Image.open(src_path) as img:
+        if img.mode in ("RGBA", "P") and str(out_path).lower().endswith((".jpg", ".jpeg")):
+            img = img.convert("RGB")
+        w, h = img.size
+        if max(w, h) > max_dim:
+            ratio = max_dim / float(max(w, h))
+            img = img.resize((max(1, int(w * ratio)), max(1, int(h * ratio))), Image.Resampling.LANCZOS)
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        suffix = Path(out_path).suffix.lower()
+        if suffix == ".webp":
+            img.save(out_path, format="WEBP", quality=84, method=4)
+        elif suffix in (".jpg", ".jpeg"):
+            img.save(out_path, format="JPEG", quality=85, optimize=True)
+        else:
+            img.save(out_path, format="PNG", optimize=True)
+        fw, fh = img.size
+    return {"ok": True, "outputPath": str(out_path), "width": fw, "height": fh, "compressed": True}
+
+
+# =============================================================================
+# CLI Entrypoint
+# =============================================================================
+
+
+def main() -> int:
+    try:
+        if len(sys.argv) >= 3 and sys.argv[1] == "--input":
+            raw = Path(sys.argv[2]).read_text(encoding="utf-8")
+        elif len(sys.argv) >= 2 and sys.argv[1] in ("health", "antigravity-models"):
+            raw = json.dumps({"action": sys.argv[1]})
+        else:
+            raw = sys.stdin.read()
+
+        payload = json.loads(raw) if raw.strip() else {}
+        action = payload.get("action") or (sys.argv[1] if len(sys.argv) >= 2 else "health")
+
+        if action == "health":
+            result = check_health(payload)
+        elif action == "parse-pdf":
+            result = parse_pdf(payload)
+        elif action == "antigravity-models":
+            result = discover_antigravity_models(payload)
+        elif action == "antigravity-chat":
+            result = run_antigravity_chat(payload)
+        elif action == "compress-image":
+            result = compress_image(payload)
+        else:
+            result = {"ok": False, "error": f"Unknown action: {action}"}
+
+        sys.stdout.write(json.dumps(result, ensure_ascii=False))
+        sys.stdout.flush()
+        return 0 if result.get("ok") else 1
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error": f"Bridge exception: {exc}"}, ensure_ascii=False))
+        sys.stdout.flush()
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

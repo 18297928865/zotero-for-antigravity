@@ -1,0 +1,178 @@
+<vbox id="zotero-antigravity-prefpane" onload="ZoteroAntigravityPrefs.init()" xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul" xmlns:html="http://www.w3.org/1999/xhtml">
+  <html:div class="ag-pref-wrap">
+    <html:h2 class="ag-pref-title">Zotero for Antigravity 插件设置</html:h2>
+    <html:p class="ag-pref-sub">默认调用本机 Antigravity（CLI / Python SDK），并支持扩展 Gemini、OpenAI、DeepSeek、Claude、Ollama 等任意 AI API。</html:p>
+
+    <!-- 1. Active Model Routing & 7-Day Update Checker -->
+    <html:section class="ag-card">
+      <html:h3>1. 模型选择与自动更新检查</html:h3>
+      <html:div class="ag-grid-2">
+        <html:label class="ag-field">
+          <html:span>全文翻译服务商</html:span>
+          <html:select id="ag-translate-provider"></html:select>
+        </html:label>
+        <html:label class="ag-field">
+          <html:span>全文翻译模型</html:span>
+          <html:select id="ag-translate-model"></html:select>
+        </html:label>
+        <html:label class="ag-field">
+          <html:span>边栏问答 / 笔记整合服务商</html:span>
+          <html:select id="ag-chat-provider"></html:select>
+        </html:label>
+        <html:label class="ag-field">
+          <html:span>边栏问答 / 笔记整合模型</html:span>
+          <html:select id="ag-chat-model"></html:select>
+        </html:label>
+      </html:div>
+
+      <html:div class="ag-row ag-mt">
+        <html:label class="ag-inline-chk">
+          <html:input type="checkbox" id="ag-auto-check-models" />
+          <html:span>自动检查本机 Antigravity 与已添加 API 是否有新模型，周期（天）：</html:span>
+        </html:label>
+        <html:input type="number" id="ag-check-interval-days" min="1" max="90" style="width:64px;" />
+        <html:button type="button" id="ag-btn-check-models" class="ag-btn ag-btn-primary">立即检查新模型</html:button>
+        <html:button type="button" id="ag-btn-health" class="ag-btn">检测本机环境</html:button>
+      </html:div>
+      <html:div id="ag-model-check-status" class="ag-status-box"></html:div>
+    </html:section>
+
+    <!-- 2. Provider Configuration -->
+    <html:section class="ag-card">
+      <html:h3>2. 本机 Antigravity 与第三方 AI API 管理</html:h3>
+      <html:div class="ag-row">
+        <html:label class="ag-field" style="flex:1;">
+          <html:span>选择要配置的 AI 服务商</html:span>
+          <html:select id="ag-edit-provider-select"></html:select>
+        </html:label>
+        <html:button type="button" id="ag-btn-add-provider" class="ag-btn">+ 新增自定义 API</html:button>
+        <html:button type="button" id="ag-btn-del-provider" class="ag-btn ag-btn-danger">删除自定义</html:button>
+      </html:div>
+
+      <html:div id="ag-provider-editor" class="ag-subcard">
+        <html:div class="ag-grid-2">
+          <html:label class="ag-field">
+            <html:span>服务商名称</html:span>
+            <html:input type="text" id="ag-prov-name" />
+          </html:label>
+          <html:label class="ag-field">
+            <html:span>协议类型</html:span>
+            <html:select id="ag-prov-type">
+              <html:option value="antigravity">本机 Antigravity</html:option>
+              <html:option value="openai">OpenAI / 兼容协议</html:option>
+              <html:option value="gemini">Google Gemini REST</html:option>
+              <html:option value="anthropic">Anthropic Claude REST</html:option>
+            </html:select>
+          </html:label>
+        </html:div>
+
+        <html:label class="ag-inline-chk ag-mt">
+          <html:input type="checkbox" id="ag-prov-enabled" />
+          <html:span>启用该服务商（自动包含在 7 天模型更新检查中）</html:span>
+        </html:label>
+
+        <html:div id="ag-antigravity-only" class="ag-grid-2 ag-mt">
+          <html:label class="ag-field">
+            <html:span>本机 Antigravity 调用模式</html:span>
+            <html:select id="ag-prov-ag-mode">
+              <html:option value="auto">自动检测（优先 agy CLI，其次 Python SDK）</html:option>
+              <html:option value="cli">Antigravity CLI (agy，支持本机 OAuth 登录)</html:option>
+              <html:option value="sdk">Antigravity Python SDK (google-antigravity)</html:option>
+            </html:select>
+          </html:label>
+          <html:label class="ag-field">
+            <html:span>agy 可执行文件路径（留空自动查找）</html:span>
+            <html:input type="text" id="ag-prov-agy-path" placeholder="如 C:\Users\...\agy.exe" />
+          </html:label>
+          <html:label class="ag-field">
+            <html:span>SDK 本地 OpenAI 地址（可选，如 Ollama）</html:span>
+            <html:input type="text" id="ag-prov-local-openai" placeholder="如 http://127.0.0.1:11434/v1" />
+          </html:label>
+          <html:label class="ag-field">
+            <html:span>SDK Gemini API Key（可选，留空读 GEMINI_API_KEY）</html:span>
+            <html:input type="password" id="ag-prov-ag-key" placeholder="使用 agy CLI OAuth 时无需填写" />
+          </html:label>
+        </html:div>
+
+        <html:div id="ag-api-only" class="ag-grid-2 ag-mt">
+          <html:label class="ag-field">
+            <html:span>API Base URL</html:span>
+            <html:input type="text" id="ag-prov-baseurl" placeholder="https://api.openai.com/v1" />
+          </html:label>
+          <html:label class="ag-field">
+            <html:span>API Key</html:span>
+            <html:input type="password" id="ag-prov-apikey" placeholder="sk-..." />
+          </html:label>
+        </html:div>
+
+        <html:div class="ag-row ag-mt">
+          <html:button type="button" id="ag-btn-save-provider" class="ag-btn ag-btn-primary">保存当前服务商</html:button>
+          <html:button type="button" id="ag-btn-fetch-one" class="ag-btn">刷新该服务商模型列表</html:button>
+          <html:span id="ag-prov-models-count" class="ag-muted"></html:span>
+        </html:div>
+      </html:div>
+    </html:section>
+
+    <!-- 3. Translation Prompt Presets -->
+    <html:section class="ag-card">
+      <html:h3>3. 论文翻译要求预设管理</html:h3>
+      <html:div class="ag-row">
+        <html:label class="ag-field" style="flex:1;">
+          <html:span>选择预设</html:span>
+          <html:select id="ag-preset-select"></html:select>
+        </html:label>
+        <html:button type="button" id="ag-btn-new-preset" class="ag-btn">+ 新建预设</html:button>
+        <html:button type="button" id="ag-btn-del-preset" class="ag-btn ag-btn-danger">删除预设</html:button>
+      </html:div>
+
+      <html:div class="ag-subcard">
+        <html:label class="ag-field">
+          <html:span>预设名称</html:span>
+          <html:input type="text" id="ag-preset-name" />
+        </html:label>
+        <html:label class="ag-field ag-mt">
+          <html:span>翻译指令要求（发送给 AI 的核心指导）</html:span>
+          <html:textarea id="ag-preset-prompt" rows="6"></html:textarea>
+        </html:label>
+        <html:div class="ag-row ag-mt">
+          <html:label class="ag-inline-chk"><html:input type="checkbox" id="ag-preset-skip-refs" /><html:span>跳过参考文献</html:span></html:label>
+          <html:label class="ag-inline-chk"><html:input type="checkbox" id="ag-preset-skip-back" /><html:span>跳过致谢/贡献/经费/利益冲突</html:span></html:label>
+          <html:label class="ag-inline-chk"><html:input type="checkbox" id="ag-preset-embed-figs" /><html:span>嵌入论文插图</html:span></html:label>
+          <html:label class="ag-inline-chk"><html:input type="checkbox" id="ag-preset-append-sum" /><html:span>文末附汇报总结</html:span></html:label>
+        </html:div>
+        <html:div class="ag-row ag-mt">
+          <html:button type="button" id="ag-btn-save-preset" class="ag-btn ag-btn-primary">保存预设</html:button>
+          <html:button type="button" id="ag-btn-set-default-preset" class="ag-btn">设为默认翻译预设</html:button>
+        </html:div>
+      </html:div>
+    </html:section>
+
+    <!-- 4. Memory Optimization & System Paths -->
+    <html:section class="ag-card">
+      <html:h3>4. 低内存优化与系统路径</html:h3>
+      <html:div class="ag-grid-2">
+        <html:label class="ag-field">
+          <html:span>内存热缓存最大文献数（建议 1-2，超出自动释放至磁盘）</html:span>
+          <html:input type="number" id="ag-max-ram-papers" min="1" max="8" />
+        </html:label>
+        <html:label class="ag-field">
+          <html:span>插图提取分辨率 DPI（建议 130-180，兼顾清晰度与内存）</html:span>
+          <html:input type="number" id="ag-figure-dpi" min="96" max="300" />
+        </html:label>
+        <html:label class="ag-field">
+          <html:span>全文整体翻译单批字符上限（默认 36000，防碎片化拆分）</html:span>
+          <html:input type="number" id="ag-max-chunk-chars" min="10000" max="120000" />
+        </html:label>
+        <html:label class="ag-field">
+          <html:span>Python 3 路径（留空自动检测）</html:span>
+          <html:input type="text" id="ag-python-path" placeholder="如 C:\Python314\python.exe" />
+        </html:label>
+      </html:div>
+      <html:div class="ag-row ag-mt">
+        <html:button type="button" id="ag-btn-save-perf" class="ag-btn ag-btn-primary">保存性能与路径设置</html:button>
+        <html:button type="button" id="ag-btn-clear-ram" class="ag-btn">立即释放插件内存缓存</html:button>
+        <html:span id="ag-ram-stats" class="ag-muted"></html:span>
+      </html:div>
+    </html:section>
+  </html:div>
+</vbox>

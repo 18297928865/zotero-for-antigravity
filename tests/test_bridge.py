@@ -1,0 +1,119 @@
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BRIDGE = ROOT / "chrome" / "content" / "helper" / "antigravity_bridge.py"
+
+
+def run_bridge(payload: dict) -> dict:
+    proc = subprocess.run(
+        [sys.executable, str(BRIDGE)],
+        input=json.dumps(payload, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    if not proc.stdout.strip():
+        raise AssertionError(f"Empty stdout (rc={proc.returncode}). stderr={proc.stderr}")
+    return json.loads(proc.stdout)
+
+
+class TestAntigravityBridge(unittest.TestCase):
+    def test_health(self):
+        res = run_bridge({"action": "health"})
+        self.assertTrue(res["ok"])
+        self.assertIn("pythonVersion", res)
+        self.assertTrue(res["pymupdfInstalled"])
+
+    def test_discover_models(self):
+        res = run_bridge({"action": "antigravity-models"})
+        self.assertTrue(res["ok"])
+        self.assertGreaterEqual(len(res["models"]), 1)
+
+    def test_parse_two_column_academic_pdf_and_skip_backmatter_and_extract_figure(self):
+        import pymupdf as fitz
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            pdf_path = tmp / "sample_paper.pdf"
+
+            doc = fitz.open()
+            # Page 1: Title + 2-column body + real vector graphic + Figure 1 caption
+            p1 = doc.new_page(width=595, height=842)
+            p1.insert_text((60, 60), "Circadian Regulation in Mammalian Cortex", fontsize=16)
+
+            # Left column
+            p1.insert_textbox(fitz.Rect(50, 100, 280, 210), "Introduction\nThis is the left column introduction paragraph describing circadian timing.", fontsize=10)
+            p1.insert_textbox(fitz.Rect(50, 220, 280, 320), "Left column second paragraph with detailed experimental conditions.", fontsize=10)
+
+            # Right column
+            p1.insert_textbox(fitz.Rect(310, 100, 545, 210), "Results\nRight column results start after the left column finishes.", fontsize=10)
+            p1.insert_textbox(fitz.Rect(310, 220, 545, 320), "Right column second paragraph referencing Figure 1 and Table 1.", fontsize=10)
+
+            # Draw a real chart/graphic above Figure 1 caption
+            shape = p1.new_shape()
+            shape.draw_rect(fitz.Rect(80, 380, 500, 560))
+            for i in range(8):
+                shape.draw_line((100 + i * 45, 540), (100 + i * 45, 420 + (i % 3) * 20))
+            shape.finish(color=(0.1, 0.3, 0.7), width=2)
+            shape.commit()
+
+            p1.insert_textbox(
+                fitz.Rect(80, 575, 515, 650),
+                "Figure 1. Representative circadian firing traces across light-dark cycles in wild-type mice.",
+                fontsize=10,
+            )
+
+            # Page 2: Discussion + Acknowledgments + Funding + Competing Interests + References
+            p2 = doc.new_page(width=595, height=842)
+            p2.insert_textbox(fitz.Rect(50, 70, 540, 140), "Discussion\nOur findings demonstrate a robust mechanism in vivo.", fontsize=11)
+            p2.insert_textbox(fitz.Rect(50, 180, 540, 210), "Acknowledgments", fontsize=12)
+            p2.insert_textbox(fitz.Rect(50, 220, 540, 260), "We thank the imaging core facility for technical help.", fontsize=10)
+            p2.insert_textbox(fitz.Rect(50, 280, 540, 310), "Author Contributions", fontsize=12)
+            p2.insert_textbox(fitz.Rect(50, 320, 540, 360), "A.B. designed the study and performed experiments.", fontsize=10)
+            p2.insert_textbox(fitz.Rect(50, 380, 540, 410), "Competing Interests", fontsize=12)
+            p2.insert_textbox(fitz.Rect(50, 420, 540, 450), "The authors declare no competing interests.", fontsize=10)
+            p2.insert_textbox(fitz.Rect(50, 480, 540, 510), "References", fontsize=12)
+            p2.insert_textbox(fitz.Rect(50, 520, 540, 620), "1. Takahashi JS. Transcriptional architecture of the mammalian circadian clock. Nat Rev Genet 2017.", fontsize=9)
+
+            doc.save(str(pdf_path))
+            doc.close()
+
+            res = run_bridge(
+                {
+                    "action": "parse-pdf",
+                    "pdfPath": str(pdf_path),
+                    "outputDir": str(tmp / "out"),
+                    "extractFigures": True,
+                    "skipReferences": True,
+                    "skipBackmatter": True,
+                }
+            )
+            self.assertTrue(res["ok"], res)
+            joined = "\n".join(p["text"] for p in res["paragraphs"])
+
+            # Verify 2-column reading order: left column paragraphs precede right column paragraphs
+            self.assertLess(joined.index("left column introduction"), joined.index("Right column results"))
+            self.assertLess(joined.index("Left column second"), joined.index("Right column results"))
+
+            # Verify backmatter & references are excluded
+            self.assertNotIn("imaging core facility", joined)
+            self.assertNotIn("A.B. designed the study", joined)
+            self.assertNotIn("no competing interests", joined)
+            self.assertNotIn("Takahashi JS", joined)
+            self.assertIn("robust mechanism in vivo", joined)
+
+            # Verify Figure 1 was extracted and saved on disk
+            self.assertEqual(len(res["figures"]), 1)
+            fig = res["figures"][0]
+            self.assertEqual(fig["label"], "Figure 1")
+            self.assertTrue(Path(fig["imagePath"]).is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

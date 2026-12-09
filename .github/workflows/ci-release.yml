@@ -1,0 +1,56 @@
+name: Test & Build Zotero XPI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test deps
+        run: pip install pymupdf pillow
+
+      - name: Run JS syntax & unit tests
+        run: |
+          node --check bootstrap.js
+          node --check chrome/content/preferences.js
+          for f in chrome/content/modules/*.js; do node --check "$f"; done
+          npm run test:js
+
+      - name: Run Python bridge tests
+        run: npm run test:py
+
+      - name: Build XPI package
+        run: npm run build
+
+      - name: Upload XPI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zotero-for-antigravity-xpi
+          path: dist/zotero-for-antigravity.xpi
+
+      - name: Create GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/zotero-for-antigravity.xpi
+          generate_release_notes: true

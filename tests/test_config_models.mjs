@@ -1,0 +1,115 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
+
+function loadModules(relPaths) {
+  const ctx = vm.createContext({ globalThis: undefined, setTimeout, clearTimeout });
+  ctx.globalThis = ctx;
+  for (const relPath of relPaths) {
+    const code = fs.readFileSync(path.join(ROOT, relPath), "utf8");
+    vm.runInContext(code, ctx, { filename: relPath });
+  }
+  return ctx.ZoteroAntigravity;
+}
+
+const AG = loadModules([
+  "chrome/content/modules/config.js",
+  "chrome/content/modules/memory-manager.js",
+]);
+
+test("Default settings preserve exact user PhD translation prompt and local Antigravity default", () => {
+  AG.Config.resetMemoryFallbackStore();
+  const s = AG.Config.loadSettings();
+  assert.equal(s.activeTranslateProviderId, "antigravity");
+  assert.equal(s.activeChatProviderId, "antigravity");
+  assert.equal(s.modelCheckIntervalDays, 7);
+
+  const preset = AG.Config.getPreset(s);
+  assert.ok(preset.prompt.includes("我是一名博士生，正准备给文献汇报"));
+  assert.ok(preset.prompt.includes("致谢、作者贡献、经费与利益冲突不需要翻译"));
+  assert.ok(preset.prompt.includes("翻译时应考虑全文，不要把文献拆的很散再翻译"));
+});
+
+test("Preset CRUD and custom OpenAI-compatible provider CRUD work cleanly", () => {
+  AG.Config.resetMemoryFallbackStore();
+  const created = AG.Config.upsertPreset({
+    name: "神经科学精读预设",
+    prompt: "保留脑区英文缩写",
+    isDefault: true,
+  });
+  let s = AG.Config.loadSettings();
+  assert.equal(s.activePresetId, created.id);
+  assert.equal(AG.Config.getPreset(s).name, "神经科学精读预设");
+
+  assert.equal(AG.Config.deletePreset(created.id), true);
+  s = AG.Config.loadSettings();
+  assert.notEqual(s.activePresetId, created.id);
+
+  const prov = AG.Config.addCustomProvider({
+    name: "Moonshot Kimi",
+    type: "openai",
+    baseUrl: "https://api.moonshot.cn/v1/",
+    apiKey: "test-key",
+  });
+  assert.equal(prov.baseUrl, "https://api.moonshot.cn/v1");
+  assert.equal(AG.Config.deleteCustomProvider(prov.id), true);
+});
+
+test("7-day automatic model update scheduler and diff detection work accurately", () => {
+  const base = 1_700_000_000_000;
+  const sixDays = 6 * 24 * 60 * 60 * 1000;
+  const sevenDays = 7 * 24 * 60 * 60 * 1000;
+
+  assert.equal(AG.Config.isModelCheckDue({ autoCheckModelsEnabled: true, modelCheckIntervalDays: 7, lastModelCheckAt: 0 }, base), true);
+  assert.equal(AG.Config.isModelCheckDue({ autoCheckModelsEnabled: true, modelCheckIntervalDays: 7, lastModelCheckAt: base }, base + sixDays), false);
+  assert.equal(AG.Config.isModelCheckDue({ autoCheckModelsEnabled: true, modelCheckIntervalDays: 7, lastModelCheckAt: base }, base + sevenDays), true);
+  assert.equal(AG.Config.isModelCheckDue({ autoCheckModelsEnabled: false, modelCheckIntervalDays: 7, lastModelCheckAt: 0 }, base), false);
+
+  const { merged, added } = AG.Config.diffDiscoveredModels(
+    [{ id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }],
+    [
+      { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+      { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+    ]
+  );
+  assert.equal(merged.length, 2);
+  assert.equal(added.length, 1);
+  assert.equal(added[0].id, "gemini-4-neon");
+  assert.equal(merged.find((m) => m.id === "gemini-4-neon").isNew, true);
+});
+
+test("BoundedLRU strictly bounds in-RAM papers and evicts oldest entry", () => {
+  const lru = new AG.MemoryManager.BoundedLRU(2);
+  lru.set("P1", { data: 1 });
+  lru.set("P2", { data: 2 });
+  assert.equal(lru.size(), 2);
+  // Touch P1 so P2 becomes oldest
+  assert.deepEqual(lru.get("P1"), { data: 1 });
+  lru.set("P3", { data: 3 });
+  assert.equal(lru.size(), 2);
+  assert.equal(lru.get("P2"), undefined);
+  assert.deepEqual(lru.get("P1"), { data: 1 });
+  assert.deepEqual(lru.get("P3"), { data: 3 });
+});
+
+test("manifest.json contains all Zotero 7-10 mandatory fields (id, update_url, strict_max_version)", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"));
+  const z = manifest.applications?.zotero;
+  assert.ok(z?.id && /^[a-z0-9-._]*@[a-z0-9-._]+$/i.test(z.id));
+  assert.ok(z?.update_url && z.update_url.startsWith("https://"));
+  assert.ok(z?.strict_max_version);
+});
+
+test("bootstrap.js main/library/item menu has no illegal top-level separator", () => {
+  const src = fs.readFileSync(path.join(ROOT, "bootstrap.js"), "utf8");
+  const idx = src.indexOf('target: "main/library/item"');
+  assert.ok(idx > 0);
+  const block = src.slice(idx, src.indexOf("menuType: \"submenu\"", idx));
+  assert.ok(!block.includes('menuType: "separator"'), "Top-level separator breaks Zotero GROUPED_TARGETS validation");
+});

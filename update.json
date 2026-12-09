@@ -1,0 +1,19 @@
+{
+  "addons": {
+    "zotero-for-antigravity@antigravity.local": {
+      "updates": [
+        {
+          "version": "1.0.1",
+          "update_link": "https://github.com/18297928865/zotero-for-antigravity/releases/download/v1.0.1/zotero-for-antigravity.xpi",
+          "update_hash": "sha256:641be7d642c324db90b8fdfd7d6cdcb2fe19e2b2861102396e523a1fb9393f94",
+          "applications": {
+            "zotero": {
+              "strict_min_version": "7.0",
+              "strict_max_version": "11.*"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

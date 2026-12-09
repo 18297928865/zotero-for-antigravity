@@ -1,0 +1,484 @@
+/* global Zotero, Services, ChromeUtils, Components, IOUtils, PathUtils */
+/**
+ * Zotero for Antigravity - Bootstrap Lifecycle Entrypoint (Zotero 7 / 8 / 9 / 10 / 11)
+ */
+
+var pluginID = "zotero-for-antigravity@antigravity.local";
+var pluginRootURI = null;
+var chromeHandle = null;
+var registeredMenuIDs = [];
+var registeredPrefPaneID = null;
+var tabCloseListener = null;
+
+function getSafeTimers() {
+  try {
+    const mod = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs");
+    return {
+      setTimeout: mod.setTimeout,
+      clearTimeout: mod.clearTimeout,
+      setInterval: mod.setInterval,
+      clearInterval: mod.clearInterval,
+    };
+  } catch (_e) {
+    return {
+      setTimeout: (fn, ms) => Zotero.getMainWindow().setTimeout(fn, ms),
+      clearTimeout: (id) => Zotero.getMainWindow().clearTimeout(id),
+      setInterval: (fn, ms) => Zotero.getMainWindow().setInterval(fn, ms),
+      clearInterval: (id) => Zotero.getMainWindow().clearInterval(id),
+    };
+  }
+}
+
+function getSafeFetch() {
+  if (typeof fetch === "function") return fetch;
+  if (typeof globalThis !== "undefined" && typeof globalThis.fetch === "function") {
+    return globalThis.fetch.bind(globalThis);
+  }
+  return (...args) => {
+    const win = Zotero.getMainWindow();
+    if (win && typeof win.fetch === "function") {
+      return win.fetch(...args);
+    }
+    throw new Error("fetch API is unavailable.");
+  };
+}
+
+function getSafeBase64() {
+  const safeBtoa = (str) => {
+    if (typeof btoa === "function") return btoa(str);
+    const win = Zotero.getMainWindow();
+    if (win && typeof win.btoa === "function") return win.btoa(str);
+    return Zotero.Utilities.Internal.Base64.encode(str);
+  };
+  const safeAtob = (str) => {
+    if (typeof atob === "function") return atob(str);
+    const win = Zotero.getMainWindow();
+    if (win && typeof win.atob === "function") return win.atob(str);
+    return Zotero.Utilities.Internal.Base64.decode(str);
+  };
+  return { btoa: safeBtoa, atob: safeAtob };
+}
+
+function registerChromePackage(rootURI) {
+  try {
+    const aomStartup = Components.classes[
+      "@mozilla.org/addons/addon-manager-startup;1"
+    ].getService(Components.interfaces.amIAddonManagerStartup);
+    const manifestURI = Services.io.newURI(rootURI + "manifest.json");
+    chromeHandle = aomStartup.registerChrome(manifestURI, [
+      ["content", "zotero-antigravity", rootURI + "chrome/content/"],
+    ]);
+  } catch (err) {
+    Zotero.logError(err);
+  }
+}
+
+function loadPluginModules(rootURI) {
+  const timers = getSafeTimers();
+  const base64 = getSafeBase64();
+  const safeFetch = getSafeFetch();
+
+  Zotero.Antigravity = Zotero.Antigravity || {};
+  Zotero.Antigravity.rootURI = rootURI;
+  Zotero.Antigravity.chromeURI = "chrome://zotero-antigravity/content/";
+  Zotero.Antigravity.pluginID = pluginID;
+
+  const scope = {
+    Zotero,
+    Services,
+    ChromeUtils,
+    Components,
+    IOUtils,
+    PathUtils,
+    fetch: safeFetch,
+    btoa: base64.btoa,
+    atob: base64.atob,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval,
+    ZoteroAntigravity: Zotero.Antigravity,
+  };
+  scope.globalThis = scope;
+
+  const moduleFiles = [
+    "chrome/content/modules/config.js",
+    "chrome/content/modules/memory-manager.js",
+    "chrome/content/modules/bridge.js",
+    "chrome/content/modules/ai-client.js",
+    "chrome/content/modules/alignment.js",
+    "chrome/content/modules/html-renderer.js",
+    "chrome/content/modules/translator.js",
+    "chrome/content/modules/notes-service.js",
+    "chrome/content/modules/reader-hooks.js",
+    "chrome/content/modules/sidebar-ui.js",
+  ];
+
+  for (const relPath of moduleFiles) {
+    Services.scriptloader.loadSubScript(rootURI + relPath, scope);
+  }
+}
+
+function getSelectedItems(window) {
+  const win = window || Zotero.getMainWindow();
+  const zp = win && win.ZoteroPane;
+  if (!zp || !zp.getSelectedItems) return [];
+  return zp.getSelectedItems() || [];
+}
+
+function getSelectedPrimaryItem(window) {
+  const items = getSelectedItems(window);
+  return items.length > 0 ? items[0] : null;
+}
+
+async function translateSelectedItems(items) {
+  const list = (items && items.length > 0 ? items : getSelectedItems()).filter(Boolean);
+  if (list.length === 0) {
+    Zotero.alert(null, "Antigravity", "请先在文献库中选中至少一篇包含 PDF 的文献。");
+    return;
+  }
+
+  // Deduplicate by parent item key so selecting both parent & PDF only translates once
+  const uniqueParents = [];
+  const seenKeys = new Set();
+  for (const it of list) {
+    const { parentItem, pdfAttachment } = Zotero.Antigravity.Translator.resolveParentAndPdf(it);
+    if (parentItem && pdfAttachment && !seenKeys.has(parentItem.key)) {
+      seenKeys.add(parentItem.key);
+      uniqueParents.push(parentItem);
+    }
+  }
+
+  if (uniqueParents.length === 0) {
+    Zotero.alert(null, "Antigravity", "所选文献中未找到可翻译的本地 PDF 附件。");
+    return;
+  }
+
+  let succeeded = 0;
+  const failures = [];
+  for (let i = 0; i < uniqueParents.length; i++) {
+    const parentItem = uniqueParents[i];
+    try {
+      await Zotero.Antigravity.Translator.translatePaperItem(parentItem);
+      succeeded++;
+      Zotero.Antigravity.SidebarUI.refreshActiveSidebar(parentItem.key);
+    } catch (err) {
+      const title = (parentItem.getField && parentItem.getField("title")) || parentItem.key;
+      failures.push(`${title}: ${err && err.message ? err.message : String(err)}`);
+    }
+  }
+
+  if (failures.length > 0) {
+    Zotero.alert(
+      null,
+      `Antigravity 翻译结果（成功 ${succeeded}/${uniqueParents.length}）`,
+      failures.join("\n\n")
+    );
+  }
+}
+
+function registerContextMenus(id, chromeBase) {
+  registeredMenuIDs = [];
+  if (!Zotero.MenuManager || !Zotero.MenuManager.registerMenu) return;
+
+  const iconUri = chromeBase + "icons/antigravity.svg";
+
+  // 1. Library item right-click menu (NO top-level separator — required by Zotero GROUPED_TARGETS!)
+  const itemMenuConfig = {
+    menuID: "zotero-antigravity-item-menu",
+    pluginID: id,
+    target: "main/library/item",
+    menus: [
+      {
+        menuType: "menuitem",
+        l10nID: "zotero-antigravity-menu-translate",
+        icon: iconUri,
+        onCommand: async (_event, context) => {
+          const items = (context && context.items && context.items.length ? context.items : getSelectedItems());
+          await translateSelectedItems(items);
+        },
+      },
+      {
+        menuType: "submenu",
+        l10nID: "zotero-antigravity-menu-submenu",
+        icon: iconUri,
+        menus: [
+          {
+            menuType: "menuitem",
+            l10nID: "zotero-antigravity-menu-open-translation",
+            onCommand: (_event, context) => {
+              const item = (context && context.items && context.items[0]) || getSelectedPrimaryItem();
+              if (!item) return;
+              const { parentItem } = Zotero.Antigravity.Translator.resolveParentAndPdf(item);
+              const att = Zotero.Antigravity.Translator.findExistingTranslationAttachment(parentItem);
+              if (att && Zotero.Reader && Zotero.Reader.open) {
+                Zotero.Reader.open(att.id);
+              } else {
+                Zotero.alert(null, "Antigravity", "该文献尚未生成译文附件，请先点击「一键翻译所选文献」。");
+              }
+            },
+          },
+          {
+            menuType: "menuitem",
+            l10nID: "zotero-antigravity-menu-ask-ai",
+            onCommand: (_event, context) => {
+              const item = (context && context.items && context.items[0]) || getSelectedPrimaryItem();
+              if (item) {
+                Zotero.Antigravity.SidebarUI.openTabForItem(item, "qa");
+              }
+            },
+          },
+          {
+            menuType: "menuitem",
+            l10nID: "zotero-antigravity-menu-image-note",
+            onCommand: (_event, context) => {
+              const item = (context && context.items && context.items[0]) || getSelectedPrimaryItem();
+              if (item) {
+                Zotero.Antigravity.SidebarUI.openTabForItem(item, "image-note");
+              }
+            },
+          },
+          {
+            menuType: "separator",
+          },
+          {
+            menuType: "menuitem",
+            l10nID: "zotero-antigravity-menu-check-models",
+            onCommand: async () => {
+              try {
+                const res = await Zotero.Antigravity.AIClient.checkAllModelsForUpdates({ force: true, silent: false });
+                if (res.newModels.length === 0) {
+                  const pw = new Zotero.ProgressWindow({ closeOnClick: true });
+                  pw.changeHeadline("Zotero for Antigravity");
+                  pw.addDescription("模型列表已检查完成，暂无新模型。");
+                  pw.show();
+                  pw.startCloseTimer(3500);
+                }
+              } catch (err) {
+                Zotero.alert(null, "检查模型更新失败", err && err.message ? err.message : String(err));
+              }
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  // 2. Top Tools menu entry so translation & model check are always 1 click away in Library view
+  const toolsMenuConfig = {
+    menuID: "zotero-antigravity-tools-menu",
+    pluginID: id,
+    target: "main/menubar/tools",
+    menus: [
+      {
+        menuType: "submenu",
+        l10nID: "zotero-antigravity-menu-submenu",
+        icon: iconUri,
+        menus: [
+          {
+            menuType: "menuitem",
+            l10nID: "zotero-antigravity-menu-translate",
+            onCommand: async () => {
+              await translateSelectedItems(getSelectedItems());
+            },
+          },
+          {
+            menuType: "menuitem",
+            l10nID: "zotero-antigravity-menu-check-models",
+            onCommand: async () => {
+              try {
+                const res = await Zotero.Antigravity.AIClient.checkAllModelsForUpdates({ force: true, silent: false });
+                if (res.newModels.length === 0) {
+                  const pw = new Zotero.ProgressWindow({ closeOnClick: true });
+                  pw.changeHeadline("Zotero for Antigravity");
+                  pw.addDescription("模型列表已检查完成，暂无新模型。");
+                  pw.show();
+                  pw.startCloseTimer(3500);
+                }
+              } catch (err) {
+                Zotero.alert(null, "检查模型更新失败", err && err.message ? err.message : String(err));
+              }
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  for (const cfg of [itemMenuConfig, toolsMenuConfig]) {
+    try {
+      const regId = Zotero.MenuManager.registerMenu(cfg);
+      if (regId) registeredMenuIDs.push(regId);
+    } catch (err) {
+      Zotero.logError(err);
+    }
+  }
+}
+
+function injectLibraryToolbarButton(window) {
+  try {
+    if (!window || !window.document) return;
+    const doc = window.document;
+    if (doc.getElementById("zotero-antigravity-tb-translate")) return;
+    const toolbar = doc.getElementById("zotero-items-toolbar");
+    if (!toolbar) return;
+
+    const btn = doc.createXULElement ? doc.createXULElement("toolbarbutton") : doc.createElement("button");
+    btn.id = "zotero-antigravity-tb-translate";
+    btn.className = "zotero-tb-button";
+    btn.setAttribute("label", "Antigravity 翻译");
+    btn.setAttribute("tooltiptext", "Antigravity：一键翻译文献库中选中的文献");
+    const iconUri = (Zotero.Antigravity && Zotero.Antigravity.chromeURI ? Zotero.Antigravity.chromeURI : pluginRootURI + "chrome/content/") + "icons/antigravity.svg";
+    btn.setAttribute("image", iconUri);
+    btn.style.listStyleImage = `url("${iconUri}")`;
+    btn.addEventListener("command", () => {
+      translateSelectedItems(getSelectedItems(window));
+    });
+    toolbar.appendChild(btn);
+  } catch (err) {
+    Zotero.logError(err);
+  }
+}
+
+function removeLibraryToolbarButton(window) {
+  try {
+    const btn = window && window.document && window.document.getElementById("zotero-antigravity-tb-translate");
+    if (btn) btn.remove();
+  } catch (_e) {
+    // ignore
+  }
+}
+
+function attachTabMemoryEviction(window) {
+  try {
+    const tabs = window && window.Zotero_Tabs;
+    if (!tabs || typeof tabs.addListener !== "function") return;
+    tabCloseListener = (event, data) => {
+      if (event === "close" && data && data.data && data.data.itemID) {
+        const att = Zotero.Items.get(data.data.itemID);
+        if (att) {
+          const parentKey = att.parentItemID ? (Zotero.Items.get(att.parentItemID) || att).key : att.key;
+          Zotero.Antigravity.MemoryManager.evictPaperFromRam(parentKey);
+        }
+      }
+    };
+    tabs.addListener(tabCloseListener);
+  } catch (_e) {
+    // non-fatal
+  }
+}
+
+function injectFTLIntoWindow(window) {
+  try {
+    if (window && window.MozXULElement && window.MozXULElement.insertFTLIfNeeded) {
+      window.MozXULElement.insertFTLIfNeeded("zotero-antigravity.ftl");
+    }
+  } catch (_e) {
+    // ignore
+  }
+}
+
+function install() {}
+
+async function startup({ id, rootURI }) {
+  pluginID = id || pluginID;
+  pluginRootURI = rootURI;
+
+  registerChromePackage(rootURI);
+  loadPluginModules(rootURI);
+
+  const chromeBase = chromeHandle ? "chrome://zotero-antigravity/content/" : rootURI + "chrome/content/";
+
+  // Inject FTL & Library toolbar button into any already-open windows (e.g., hot-installing while Zotero is open)
+  try {
+    for (const win of Zotero.getMainWindows()) {
+      injectFTLIntoWindow(win);
+      injectLibraryToolbarButton(win);
+    }
+  } catch (_e) {
+    // ignore
+  }
+
+  // Register Preferences Pane
+  if (Zotero.PreferencePanes && Zotero.PreferencePanes.register) {
+    registeredPrefPaneID = await Zotero.PreferencePanes.register({
+      pluginID,
+      src: chromeBase + "preferences.xhtml",
+      scripts: [chromeBase + "preferences.js"],
+      stylesheets: [chromeBase + "preferences.css"],
+      label: "Antigravity",
+      image: chromeBase + "icons/antigravity.svg",
+    });
+  }
+
+  // Register Sidebar, Reader Hooks, and Context Menus
+  Zotero.Antigravity.SidebarUI.registerSection(pluginID);
+  Zotero.Antigravity.ReaderHooks.registerAll(pluginID);
+  registerContextMenus(pluginID, chromeBase);
+
+  // Start deferred 7-day automatic model update checker
+  Zotero.Antigravity.AIClient.startAutoModelCheckScheduler();
+}
+
+function onMainWindowLoad({ window }) {
+  injectFTLIntoWindow(window);
+  injectLibraryToolbarButton(window);
+  attachTabMemoryEviction(window);
+}
+
+function onMainWindowUnload({ window }) {
+  removeLibraryToolbarButton(window);
+  try {
+    if (tabCloseListener && window && window.Zotero_Tabs && window.Zotero_Tabs.removeListener) {
+      window.Zotero_Tabs.removeListener(tabCloseListener);
+    }
+  } catch (_e) {
+    // ignore
+  }
+  tabCloseListener = null;
+}
+
+function shutdown() {
+  try {
+    for (const win of Zotero.getMainWindows()) {
+      removeLibraryToolbarButton(win);
+    }
+  } catch (_e) {
+    // ignore
+  }
+  try {
+    if (Zotero.Antigravity) {
+      Zotero.Antigravity.AIClient.stopAutoModelCheckScheduler();
+      Zotero.Antigravity.ReaderHooks.unregisterAll();
+      Zotero.Antigravity.SidebarUI.unregisterSection();
+      Zotero.Antigravity.MemoryManager.shutdown();
+    }
+    if (Zotero.MenuManager && Zotero.MenuManager.unregisterMenu) {
+      for (const mid of registeredMenuIDs) {
+        try {
+          Zotero.MenuManager.unregisterMenu(mid);
+        } catch (_e) {
+          // ignore
+        }
+      }
+    }
+    if (registeredPrefPaneID && Zotero.PreferencePanes && Zotero.PreferencePanes.unregister) {
+      try {
+        Zotero.PreferencePanes.unregister(registeredPrefPaneID);
+      } catch (_e) {
+        // ignore
+      }
+    }
+    if (chromeHandle && typeof chromeHandle.destruct === "function") {
+      chromeHandle.destruct();
+      chromeHandle = null;
+    }
+  } catch (err) {
+    Zotero.logError(err);
+  }
+  registeredMenuIDs = [];
+  registeredPrefPaneID = null;
+  delete Zotero.Antigravity;
+}
+
+function uninstall() {}

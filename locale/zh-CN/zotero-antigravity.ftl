@@ -1,0 +1,9 @@
+zotero-antigravity-section-header = Antigravity 文献助手
+zotero-antigravity-section-sidenav = Antigravity 文献助手（译文 / AI 问答 / 图片笔记）
+zotero-antigravity-menu-submenu = Antigravity 文献助手
+zotero-antigravity-menu-translate = Antigravity：一键翻译所选文献
+zotero-antigravity-menu-open-translation = 打开译文附件
+zotero-antigravity-menu-ask-ai = 在边栏向 AI 提问
+zotero-antigravity-menu-image-note = 添加图片笔记
+zotero-antigravity-menu-check-models = 检查模型更新
+zotero-antigravity-pref-title = Antigravity

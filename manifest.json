@@ -1,0 +1,20 @@
+{
+  "manifest_version": 2,
+  "name": "Zotero for Antigravity",
+  "version": "1.0.1",
+  "description": "使用本机 Antigravity 及多模型 AI API 进行整篇学术文献逐字翻译（含插图嵌入与双向选词对照）、边栏图文问答、智能笔记整合与图片笔记管理。",
+  "homepage_url": "https://github.com/18297928865/zotero-for-antigravity",
+  "author": "Antigravity",
+  "icons": {
+    "48": "chrome/content/icons/antigravity.svg",
+    "96": "chrome/content/icons/antigravity.svg"
+  },
+  "applications": {
+    "zotero": {
+      "id": "zotero-for-antigravity@antigravity.local",
+      "update_url": "https://raw.githubusercontent.com/18297928865/zotero-for-antigravity/main/update.json",
+      "strict_min_version": "7.0",
+      "strict_max_version": "11.*"
+    }
+  }
+}

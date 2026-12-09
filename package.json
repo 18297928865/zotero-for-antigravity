@@ -1,0 +1,20 @@
+{
+  "name": "zotero-for-antigravity",
+  "version": "1.0.0",
+  "description": "Zotero 7-10 internal plugin powered by local Antigravity and multi-provider AI APIs",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build-xpi.mjs",
+    "test:js": "node --test tests/test_alignment.mjs tests/test_config_models.mjs tests/test_html_renderer.mjs",
+    "test:py": "python -m unittest discover -s tests -p \"test_*.py\" -v",
+    "test": "node --test tests/test_alignment.mjs tests/test_config_models.mjs tests/test_html_renderer.mjs"
+  },
+  "keywords": [
+    "zotero",
+    "zotero-plugin",
+    "antigravity",
+    "translation",
+    "academic-papers"
+  ],
+  "license": "MIT"
+}

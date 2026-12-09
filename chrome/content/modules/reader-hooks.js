@@ -1,0 +1,314 @@
+/* global Zotero, IOUtils */
+/**
+ * Zotero for Antigravity - PDF & Snapshot Reader Hooks
+ *
+ * Hooks into Zotero 7-10 official Reader APIs:
+ * 1. `renderTextSelectionPopup`:
+ *    - ZERO-AI instant bidirectional lookup right inside the selection popup!
+ *      * Original PDF open -> selects English -> shows cached Chinese translation immediately
+ *      * Translated HTML open -> selects Chinese -> shows cached English original immediately
+ *    - "问 Antigravity" button -> sends selected text + page to Sidebar AI Q&A
+ * 2. `createAnnotationContextMenu` & `renderSidebarAnnotationHeader`:
+ *    - For area/image annotations: "用此图片问 AI" and "添加为图片笔记"
+ *    - For text annotations: "用此高亮问 AI" and "查看本地译文"
+ * 3. `renderToolbar`:
+ *    - Quick one-click "翻译全文" button right in the Reader toolbar
+ */
+(function (root) {
+  "use strict";
+
+  const NS = (root.ZoteroAntigravity = root.ZoteroAntigravity || {});
+
+  const REGISTERED_HANDLERS = [];
+
+  function resolveParentFromReader(reader) {
+    if (!reader || !reader.itemID) return { parentItem: null, attItem: null };
+    const attItem = Zotero.Items.get(reader.itemID);
+    if (!attItem) return { parentItem: null, attItem: null };
+    const parentItem = attItem.parentItemID ? Zotero.Items.get(attItem.parentItemID) : attItem;
+    return { parentItem: parentItem || attItem, attItem };
+  }
+
+  async function resolveAnnotationImagePath(annotationOrItem) {
+    if (!annotationOrItem) return null;
+    if (annotationOrItem.annotationImagePath && (await IOUtils.exists(annotationOrItem.annotationImagePath))) {
+      return annotationOrItem.annotationImagePath;
+    }
+    try {
+      if (Zotero.Annotations && typeof Zotero.Annotations.getCacheImagePath === "function") {
+        const p = Zotero.Annotations.getCacheImagePath(annotationOrItem);
+        if (p && (await IOUtils.exists(p))) return p;
+      }
+    } catch (_e) {
+      // ignore
+    }
+    return null;
+  }
+
+  function isTranslatedAttachment(attItem) {
+    if (!attItem) return false;
+    const title = attItem.getField ? attItem.getField("title") || "" : "";
+    const hasTag = attItem.hasTag && attItem.hasTag(NS.Translator.TRANSLATION_TAG);
+    return Boolean(hasTag || title.startsWith(NS.Translator.TRANSLATION_TITLE_PREFIX));
+  }
+
+  function registerListener(type, handler, pluginID) {
+    if (typeof Zotero === "undefined" || !Zotero.Reader || !Zotero.Reader.registerEventListener) return;
+    Zotero.Reader.registerEventListener(type, handler, pluginID);
+    REGISTERED_HANDLERS.push({ type, handler });
+  }
+
+  function registerAll(pluginID) {
+    unregisterAll();
+
+    // 1. Text Selection Popup: ZERO-AI instant lookup + Ask AI button
+    registerListener(
+      "renderTextSelectionPopup",
+      (event) => {
+        try {
+          const { reader, doc, params, append } = event;
+          const annotation = params && params.annotation;
+          const selectedText = String((annotation && annotation.text) || "").trim();
+          if (!selectedText || selectedText.length < 2) return;
+
+          const { parentItem, attItem } = resolveParentFromReader(reader);
+          if (!parentItem) return;
+
+          const pageIndex =
+            annotation && annotation.position && typeof annotation.position.pageIndex === "number"
+              ? annotation.position.pageIndex + 1
+              : null;
+
+          const wrapper = doc.createElement("div");
+          wrapper.style.cssText =
+            "display:flex;flex-direction:column;gap:6px;margin-top:6px;padding-top:6px;border-top:1px solid rgba(128,128,128,0.25);max-width:340px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;";
+
+          const btnRow = doc.createElement("div");
+          btnRow.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;align-items:center;";
+
+          // Button 1: Ask Antigravity AI
+          const askBtn = doc.createElement("button");
+          askBtn.type = "button";
+          askBtn.textContent = "问 Antigravity";
+          askBtn.style.cssText =
+            "padding:3px 9px;border-radius:6px;border:1px solid #3b82f6;background:#eff6ff;color:#1d4ed8;font-size:12px;cursor:pointer;font-weight:600;";
+          askBtn.addEventListener("click", () => {
+            if (NS.SidebarUI && NS.SidebarUI.attachSelectionToQA) {
+              NS.SidebarUI.attachSelectionToQA({
+                parentItem,
+                selectedText,
+                page: pageIndex,
+              });
+            }
+          });
+          btnRow.appendChild(askBtn);
+
+          // Button 2: Instant Local Lookup (Zero AI!)
+          const lookupBox = doc.createElement("div");
+          lookupBox.style.cssText =
+            "display:none;font-size:12.5px;line-height:1.55;max-height:170px;overflow-y:auto;padding:7px 9px;border-radius:6px;background:rgba(59,130,246,0.08);border:1px solid rgba(59,130,246,0.28);white-space:pre-wrap;word-break:break-word;";
+
+          const lookupBtn = doc.createElement("button");
+          lookupBtn.type = "button";
+          const inTranslatedDoc = isTranslatedAttachment(attItem);
+          lookupBtn.textContent = inTranslatedDoc ? "查看英文原文" : "查看本地译文";
+          lookupBtn.style.cssText =
+            "padding:3px 9px;border-radius:6px;border:1px solid #10b981;background:#ecfdf5;color:#047857;font-size:12px;cursor:pointer;font-weight:600;";
+
+          const runLocalLookup = async (silentIfMissing) => {
+            const alignment = await NS.MemoryManager.loadAlignment(parentItem.key);
+            if (!alignment) {
+              if (!silentIfMissing) {
+                lookupBox.style.display = "block";
+                lookupBox.textContent = "该文献尚未生成本地译文缓存，请点击工具栏或边栏「一键翻译」。";
+              }
+              return;
+            }
+            const hit = inTranslatedDoc
+              ? NS.Alignment.lookupEnglishForChinese(alignment, selectedText)
+              : NS.Alignment.lookupAuto(alignment, selectedText, pageIndex);
+            if (!hit) {
+              if (!silentIfMissing) {
+                lookupBox.style.display = "block";
+                lookupBox.textContent = "未在本地译文缓存中匹配到对应段落（可能属于未翻译的参考文献或页眉）。";
+              }
+              return;
+            }
+            const label = hit.direction === "zh->en" ? "对应英文原文（本地缓存 · 0 AI 消耗）" : "对应中文译文（本地缓存 · 0 AI 消耗）";
+            const textToShow =
+              hit.direction === "zh->en"
+                ? hit.isPartial
+                  ? `${hit.matchedExcerpt}\n\n[完整段]\n${hit.fullOriginal}`
+                  : hit.fullOriginal
+                : hit.isPartial
+                  ? `${hit.matchedExcerpt}\n\n[完整段]\n${hit.fullTranslation}`
+                  : hit.fullTranslation;
+
+            lookupBox.style.display = "block";
+            lookupBox.replaceChildren();
+            const head = doc.createElement("div");
+            head.style.cssText = "font-size:11px;font-weight:600;color:#047857;margin-bottom:4px;";
+            head.textContent = `${label}${hit.page ? ` · p.${hit.page}` : ""}`;
+            const body = doc.createElement("div");
+            body.textContent = textToShow;
+            lookupBox.appendChild(head);
+            lookupBox.appendChild(body);
+
+            // Also highlight in sidebar if sidebar is open
+            if (NS.SidebarUI && NS.SidebarUI.highlightLookupResult) {
+              NS.SidebarUI.highlightLookupResult(parentItem.key, hit);
+            }
+          };
+
+          lookupBtn.addEventListener("click", () => {
+            runLocalLookup(false);
+          });
+          btnRow.appendChild(lookupBtn);
+
+          wrapper.appendChild(btnRow);
+          wrapper.appendChild(lookupBox);
+          append(wrapper);
+
+          // Automatically show cached lookup immediately if alignment cache already exists (ZERO AI!)
+          NS.MemoryManager.hasAlignment(parentItem.key).then((exists) => {
+            if (exists) {
+              runLocalLookup(true);
+            }
+          });
+        } catch (err) {
+          if (typeof Zotero !== "undefined" && Zotero.logError) Zotero.logError(err);
+        }
+      },
+      pluginID
+    );
+
+    // 2. Annotation Context Menu (handles Image / Area selection & Text Highlights)
+    registerListener(
+      "createAnnotationContextMenu",
+      (event) => {
+        try {
+          const { reader, params, append } = event;
+          const ids = (params && params.ids) || [];
+          if (ids.length === 0) return;
+
+          const { parentItem } = resolveParentFromReader(reader);
+          if (!parentItem) return;
+
+          const firstId = ids[0];
+          const annotItem =
+            Zotero.Items.getByLibraryAndKey(parentItem.libraryID, firstId) || Zotero.Items.get(firstId);
+          if (!annotItem) return;
+
+          const annotType = annotItem.annotationType || "";
+          const isImage = annotType === "image";
+
+          append({
+            label: isImage ? "Antigravity：用此图片问 AI" : "Antigravity：用此选段问 AI",
+            async onCommand() {
+              const imagePath = isImage ? await resolveAnnotationImagePath(annotItem) : null;
+              const selectedText = annotItem.annotationText || annotItem.annotationComment || "";
+              const page = annotItem.annotationPageLabel ? Number(annotItem.annotationPageLabel) || null : null;
+              if (NS.SidebarUI && NS.SidebarUI.attachSelectionToQA) {
+                NS.SidebarUI.attachSelectionToQA({
+                  parentItem,
+                  selectedText,
+                  imagePath,
+                  page,
+                });
+              }
+            },
+          });
+
+          if (isImage) {
+            append({
+              label: "Antigravity：保存为图片笔记",
+              async onCommand() {
+                const imagePath = await resolveAnnotationImagePath(annotItem);
+                if (!imagePath) {
+                  Zotero.alert(null, "Antigravity 图片笔记", "未能读取该框选标注的缓存图片，请稍后重试。");
+                  return;
+                }
+                const page = annotItem.annotationPageLabel || "";
+                const caption = annotItem.annotationComment || "";
+                await NS.NotesService.addImageNote(parentItem, {
+                  imagePath,
+                  title: `框选图表${page ? ` (p.${page})` : ""}`,
+                  caption,
+                  page,
+                  targetNoteId: "new",
+                });
+                const pw = new Zotero.ProgressWindow({ closeOnClick: true });
+                pw.changeHeadline("Antigravity：已添加图片笔记");
+                pw.addDescription("框选图片已保存到当前文献的子笔记中。");
+                pw.show();
+                pw.startCloseTimer(3000);
+              },
+            });
+          }
+        } catch (err) {
+          if (typeof Zotero !== "undefined" && Zotero.logError) Zotero.logError(err);
+        }
+      },
+      pluginID
+    );
+
+    // 3. Reader Top Toolbar: One-click Translate button
+    registerListener(
+      "renderToolbar",
+      (event) => {
+        try {
+          const { reader, doc, append } = event;
+          const { parentItem, attItem } = resolveParentFromReader(reader);
+          if (!parentItem || isTranslatedAttachment(attItem)) return;
+
+          const btn = doc.createElement("button");
+          btn.className = "toolbar-button";
+          btn.title = "Antigravity：一键全文翻译并放入原文献附件";
+          btn.textContent = "译";
+          btn.style.cssText =
+            "font-weight:700;font-size:13px;padding:2px 8px;border-radius:5px;color:#2563eb;cursor:pointer;";
+          btn.addEventListener("click", async () => {
+            btn.disabled = true;
+            const origText = btn.textContent;
+            btn.textContent = "译中…";
+            try {
+              await NS.Translator.translatePaperItem(parentItem);
+              if (NS.SidebarUI && NS.SidebarUI.refreshActiveSidebar) {
+                NS.SidebarUI.refreshActiveSidebar(parentItem.key);
+              }
+            } catch (e) {
+              Zotero.alert(null, "Antigravity 翻译失败", e && e.message ? e.message : String(e));
+            } finally {
+              btn.disabled = false;
+              btn.textContent = origText;
+            }
+          });
+          append(btn);
+        } catch (err) {
+          if (typeof Zotero !== "undefined" && Zotero.logError) Zotero.logError(err);
+        }
+      },
+      pluginID
+    );
+  }
+
+  function unregisterAll() {
+    if (typeof Zotero !== "undefined" && Zotero.Reader && Zotero.Reader.unregisterEventListener) {
+      for (const entry of REGISTERED_HANDLERS) {
+        try {
+          Zotero.Reader.unregisterEventListener(entry.type, entry.handler);
+        } catch (_e) {
+          // ignore
+        }
+      }
+    }
+    REGISTERED_HANDLERS.length = 0;
+  }
+
+  NS.ReaderHooks = {
+    registerAll,
+    unregisterAll,
+    resolveParentFromReader,
+    isTranslatedAttachment,
+  };
+})(typeof globalThis !== "undefined" ? globalThis : this);
