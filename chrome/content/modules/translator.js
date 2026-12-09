@@ -61,10 +61,10 @@
   }
 
   /**
-   * Partition paragraphs into minimal holistic macro-batches ONLY if the paper exceeds `maxChunkChars`.
-   * Always cuts at heading/section boundaries so context is preserved.
+   * Partition paragraphs into minimal holistic macro-batches ONLY if the paper exceeds `maxChunkChars` (default 95,000).
+   * For 99% of academic papers, this returns 1 single whole-paper batch (zero fragmentation!).
    */
-  function buildHolisticBatches(paragraphs, maxChunkChars = 36000) {
+  function buildHolisticBatches(paragraphs, maxChunkChars = 95000) {
     const totalChars = paragraphs.reduce((acc, p) => acc + (p.text || "").length + 12, 0);
     if (totalChars <= maxChunkChars) {
       return [paragraphs];
@@ -101,7 +101,7 @@
     return headings.length > 0 ? headings.join("\n") : "(Single continuous document)";
   }
 
-  function buildBatchPrompt({ batch, batchIndex, totalBatches, title, outline, presetPrompt, glossaryHint }) {
+  function buildBatchPrompt({ batch, batchIndex, totalBatches, title, outline, presetPrompt, glossaryHint, prevContextPairs }) {
     const formattedParas = batch
       .map((p) => {
         const tag = p.isHeading ? "HEADING" : p.isCaption ? "CAPTION" : "PARA";
@@ -117,28 +117,36 @@
       "【硬性输出格式与质量规范】",
       "1. 必须忠于原文逐字翻译每一个编号段落，严禁合并、省略、改写或总结正文内容，严禁在正文段落之间穿插总结、评论或批判审计。",
       "2. 严格保留每个段落的原始编号标签 `[Pxxxx]` 独占一行或位于段首，紧跟对应中文译文，便于系统做 1:1 精确原文对齐。",
-      "3. 保留所有 Figure / Extended Data Fig. / Supplementary Fig. / Table 引用编号（如 Figure 1a、Extended Data Fig. 2）。",
-      "4. 专业符号、受体亚型、统计量请使用纯净 Unicode 或 HTML <sup>/<sub>（如 5-HT<sub>2A</sub>、±、μM、Å、K<sub>i</sub>、EC<sub>50</sub>），严禁输出原始 LaTeX `$...$` 代码。",
+      "3. 保留所有 Figure / Fig. / Extended Data Fig. / Supplementary Fig. / Table 引用编号（如 Fig. 1a、Extended Data Fig. 2）。",
+      "4. 专业符号、受体亚型、统计量请使用纯净 Unicode 或 HTML <sup>/<sub>（如 5-HT<sub>2A</sub>、±、μM、Å、K<sub>i</sub>、EC<sub>50</sub>），严禁输出原始 LaTeX `$...$` 代码或乱码符号。",
       "5. 仔细推敲英文嵌套比较结构、否定对照结构（rather than A in X, we observed B）与指代关系，确保中文句法清晰无歧义。",
+      "6. 如果个别段落中残存了无意义的孤立图表坐标数字或页眉杂音，请保持简洁准确，不要凭空编造句子。",
     ].join("\n");
 
     const userParts = [
       `论文标题：${title}`,
       totalBatches > 1
-        ? `当前为整篇论文宏观分块第 ${batchIndex + 1}/${totalBatches} 部分（请结合全文大纲保持术语与语境完全一致）。`
-        : "以下为整篇论文完整正文，请通读全文后从头到尾逐段精确翻译。",
+        ? `当前为超长论文的宏观连贯译段第 ${batchIndex + 1}/${totalBatches} 部分（请严格结合全文大纲、前文衔接语境与已确立术语表保持全文风格与译名 100% 统一）。`
+        : "以下为整篇论文清洗核验后的完整正文，请通读全文后一次性从头到尾逐段精确翻译，保持全文术语与语境完全连贯。",
       "",
       "【全文章节大纲】",
       outline,
     ];
 
     if (glossaryHint) {
-      userParts.push("", "【前文已确立术语参考（保持一致）】", glossaryHint);
+      userParts.push("", "【前文已确立术语表（全文必须保持译名一致）】", glossaryHint);
+    }
+
+    if (prevContextPairs && prevContextPairs.length > 0) {
+      const ctxStr = prevContextPairs
+        .map((pair) => `原文：${pair.en.slice(0, 320)}\n前文译文：${pair.zh.slice(0, 320)}`)
+        .join("\n---\n");
+      userParts.push("", "【紧邻前文衔接上下文（仅供保持语境连贯，请勿重复输出以下段落）】", ctxStr);
     }
 
     userParts.push(
       "",
-      "【待翻译正文（请严格按 [Pxxxx] 编号逐段输出纯译文）】",
+      "【待翻译正文（请严格按 [Pxxxx] 编号逐段输出纯译文，不要遗漏任何编号）】",
       formattedParas
     );
 
@@ -275,14 +283,14 @@
   }
 
   /**
-   * One-click full paper translation orchestrator.
+   * Stage 1: Extract & cleanly filter PDF paragraphs + figures BEFORE translation so the user
+   * (or automatic audit) can inspect and verify there is zero figure-label/header/footnote pollution.
    */
-  async function translatePaperItem(item, options = {}) {
+  async function extractPaperForReview(item, options = {}) {
     const { parentItem, pdfAttachment } = resolveParentAndPdf(item);
     if (!parentItem || !pdfAttachment) {
-      throw new Error("未找到可翻译的 PDF 附件，请先选中包含 PDF 的文献条目。");
+      throw new Error("未找到可提取的 PDF 附件，请先选中包含 PDF 的文献条目。");
     }
-
     const pdfPath = await pdfAttachment.getFilePathAsync();
     if (!pdfPath || !(await IOUtils.exists(pdfPath))) {
       throw new Error("PDF 文件不存在或尚未下载到本地。");
@@ -290,14 +298,52 @@
 
     const settings = NS.Config.loadSettings();
     const preset = NS.Config.getPreset(settings, options.presetId || settings.activePresetId);
-    const paperKey = parentItem.key;
-    const cacheDir = await NS.MemoryManager.getPaperCacheDir(paperKey);
+    const cacheDir = await NS.MemoryManager.getPaperCacheDir(parentItem.key);
 
+    const parsed = await NS.Bridge.invokeBridge({
+      action: "parse-pdf",
+      pdfPath,
+      outputDir: cacheDir,
+      extractFigures: preset.embedFigures !== false,
+      figureDpi: Number(settings.figureDpi || 150),
+      skipReferences: preset.skipReferences !== false,
+      skipBackmatter: preset.skipBackmatter !== false,
+    });
+
+    if (!parsed.ok) {
+      throw new Error(parsed.error || "PDF 正文提取失败");
+    }
+    if (!parsed.paragraphs || parsed.paragraphs.length === 0) {
+      throw new Error("未能从 PDF 中提取有效正文文本（可能为纯扫描件图片型 PDF）。");
+    }
+
+    const paperTitle =
+      (parentItem.getField && parentItem.getField("title")) ||
+      parsed.title ||
+      (pdfAttachment.getField && pdfAttachment.getField("title")) ||
+      "Untitled";
+
+    return {
+      parentItem,
+      pdfAttachment,
+      paperKey: parentItem.key,
+      cacheDir,
+      paperTitle,
+      preset,
+      parsed,
+    };
+  }
+
+  /**
+   * One-click full paper translation orchestrator (also accepts pre-verified `options.extracted`).
+   */
+  async function translatePaperItem(item, options = {}) {
+    const settings = NS.Config.loadSettings();
     const onProgress = typeof options.onProgress === "function" ? options.onProgress : () => {};
     let pw = null;
     if (typeof Zotero !== "undefined" && Zotero.ProgressWindow && !options.silentProgress) {
       pw = new Zotero.ProgressWindow({ closeOnClick: false });
-      pw.changeHeadline("Zotero for Antigravity：一键翻译文献");
+      pw.changeHeadline("Zotero for Antigravity：全文翻译进行中");
       pw.show();
     }
 
@@ -313,42 +359,42 @@
     };
 
     try {
-      updateProgress("1/4 正在解析 PDF 全文结构与提取插图（PyMuPDF）...");
-      const parsed = await NS.Bridge.invokeBridge({
-        action: "parse-pdf",
-        pdfPath,
-        outputDir: cacheDir,
-        extractFigures: preset.embedFigures !== false,
-        figureDpi: Number(settings.figureDpi || 150),
-        skipReferences: preset.skipReferences !== false,
-        skipBackmatter: preset.skipBackmatter !== false,
-      });
-
-      if (!parsed.ok) {
-        throw new Error(parsed.error || "PDF 解析失败");
-      }
-      if (!parsed.paragraphs || parsed.paragraphs.length === 0) {
-        throw new Error("未能从 PDF 中提取有效正文文本（可能为纯扫描件图片型 PDF）。");
+      let extracted = options.extracted;
+      if (!extracted) {
+        updateProgress("1/4 正在提取正文并自动过滤图内文字、页眉、脚注与乱码符号...");
+        extracted = await extractPaperForReview(item, options);
+      } else {
+        updateProgress("1/4 已载入核验通过的待翻译文段...");
       }
 
-      const paperTitle =
-        (parentItem.getField && parentItem.getField("title")) || parsed.title || pdfAttachment.getField("title") || "Untitled";
-      const batches = buildHolisticBatches(parsed.paragraphs, Number(settings.maxChunkChars || 36000));
+      const { parentItem, pdfAttachment, paperKey, cacheDir, paperTitle, preset, parsed } = extracted;
+      const rep = parsed.extractionReport || {};
+      const cleanedNotice =
+        rep.removedFigureText || rep.removedHeaderFooter || rep.removedNoiseFragments
+          ? `（已过滤图内文字 ${rep.removedFigureText || 0}、页眉脚注 ${rep.removedHeaderFooter || 0}、噪点 ${
+              rep.removedNoiseFragments || 0
+            }，合并断段 ${rep.mergedContinuations || 0}）`
+          : "";
+
+      const batches = buildHolisticBatches(parsed.paragraphs, Number(settings.maxChunkChars || 95000));
       const outline = buildPaperOutline(parsed.paragraphs);
 
       updateProgress(
-        `2/4 已提取 ${parsed.paragraphs.length} 段与 ${parsed.figures.length} 张插图，开始全文整体翻译（共 ${batches.length} 批）...`
+        `2/4 清洗后共 ${parsed.paragraphs.length} 段正文与 ${parsed.figures.length} 张插图${cleanedNotice}，开始${
+          batches.length === 1 ? "整篇一次性" : ` ${batches.length} 段宏观连贯`
+        }翻译...`
       );
 
       const translatedMap = new Map();
       let glossaryHint = "";
+      let prevContextPairs = [];
       let usedModel = "";
       let usedProvider = "";
 
       for (let bIdx = 0; bIdx < batches.length; bIdx++) {
         const batch = batches[bIdx];
         if (batches.length > 1) {
-          updateProgress(`2/4 正在翻译宏观段落组 ${bIdx + 1}/${batches.length}（保持全文上下文连贯）...`);
+          updateProgress(`2/4 正在翻译宏观段落组 ${bIdx + 1}/${batches.length}（携带全文大纲与衔接语境）...`);
         }
         const { systemPrompt, prompt } = buildBatchPrompt({
           batch,
@@ -358,6 +404,7 @@
           outline,
           presetPrompt: preset.prompt,
           glossaryHint,
+          prevContextPairs,
         });
 
         const res = await NS.AIClient.generate({
@@ -376,13 +423,45 @@
           translatedMap.set(k, v);
         }
 
-        // Accumulate terminology glossary for subsequent macro-batches
+        // Seamless missing-paragraph continuation if model truncated a huge single-pass response
+        const missing = batch.filter((p) => !translatedMap.has(p.id));
+        if (missing.length > 0 && missing.length < batch.length) {
+          updateProgress(`2/4 正在自动补全余下 ${missing.length} 段（保持无缝语境衔接）...`);
+          const doneTail = batch
+            .filter((p) => translatedMap.has(p.id))
+            .slice(-3)
+            .map((p) => ({ en: p.text, zh: translatedMap.get(p.id) }));
+          const contReq = buildBatchPrompt({
+            batch: missing,
+            batchIndex: bIdx,
+            totalBatches: batches.length,
+            title: paperTitle,
+            outline,
+            presetPrompt: preset.prompt,
+            glossaryHint: glossaryHint || extractGlossarySnippet(doneTail),
+            prevContextPairs: doneTail,
+          });
+          const contRes = await NS.AIClient.generate({
+            task: "translate",
+            providerId: options.providerId,
+            model: options.model,
+            systemPrompt: contReq.systemPrompt,
+            prompt: contReq.prompt,
+          });
+          const contMap = parseTaggedTranslation(contRes.text, missing);
+          for (const [k, v] of contMap.entries()) {
+            translatedMap.set(k, v);
+          }
+        }
+
+        // Accumulate terminology glossary + last 2 paragraphs context for subsequent macro-batches
         if (bIdx + 1 < batches.length) {
-          const pairs = batch.map((p) => ({ zh: batchMap.get(p.id) || "" }));
+          const pairs = batch.map((p) => ({ en: p.text, zh: translatedMap.get(p.id) || "" }));
           const nextGloss = extractGlossarySnippet(pairs);
           if (nextGloss) {
             glossaryHint = glossaryHint ? glossaryHint + "；" + nextGloss : nextGloss;
           }
+          prevContextPairs = pairs.slice(-2);
         }
       }
 
@@ -500,6 +579,7 @@
     findExistingTranslationAttachment,
     buildHolisticBatches,
     parseTaggedTranslation,
+    extractPaperForReview,
     translatePaperItem,
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

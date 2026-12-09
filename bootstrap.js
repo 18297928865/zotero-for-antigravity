@@ -131,6 +131,26 @@ function getSelectedPrimaryItem(window) {
   return items.length > 0 ? items[0] : null;
 }
 
+function setToolbarTranslatingState(isTranslating, labelText) {
+  try {
+    for (const win of Zotero.getMainWindows()) {
+      const btn = win && win.document && win.document.getElementById("zotero-antigravity-tb-translate");
+      if (!btn) continue;
+      if (isTranslating) {
+        btn.setAttribute("data-translating", "true");
+        btn.setAttribute("tooltiptext", labelText || "Antigravity：正在翻译中...");
+        btn.setAttribute("disabled", "true");
+      } else {
+        btn.removeAttribute("data-translating");
+        btn.setAttribute("tooltiptext", "Antigravity：一键翻译文献库中选中的文献");
+        btn.removeAttribute("disabled");
+      }
+    }
+  } catch (_e) {
+    // ignore
+  }
+}
+
 async function translateSelectedItems(items) {
   const list = (items && items.length > 0 ? items : getSelectedItems()).filter(Boolean);
   if (list.length === 0) {
@@ -154,18 +174,24 @@ async function translateSelectedItems(items) {
     return;
   }
 
+  setToolbarTranslatingState(true, `Antigravity：正在翻译（共 ${uniqueParents.length} 篇）...`);
   let succeeded = 0;
   const failures = [];
-  for (let i = 0; i < uniqueParents.length; i++) {
-    const parentItem = uniqueParents[i];
-    try {
-      await Zotero.Antigravity.Translator.translatePaperItem(parentItem);
-      succeeded++;
-      Zotero.Antigravity.SidebarUI.refreshActiveSidebar(parentItem.key);
-    } catch (err) {
+  try {
+    for (let i = 0; i < uniqueParents.length; i++) {
+      const parentItem = uniqueParents[i];
       const title = (parentItem.getField && parentItem.getField("title")) || parentItem.key;
-      failures.push(`${title}: ${err && err.message ? err.message : String(err)}`);
+      setToolbarTranslatingState(true, `Antigravity：正在翻译第 ${i + 1}/${uniqueParents.length} 篇《${title.slice(0, 28)}》...`);
+      try {
+        await Zotero.Antigravity.Translator.translatePaperItem(parentItem);
+        succeeded++;
+        Zotero.Antigravity.SidebarUI.refreshActiveSidebar(parentItem.key);
+      } catch (err) {
+        failures.push(`${title}: ${err && err.message ? err.message : String(err)}`);
+      }
     }
+  } finally {
+    setToolbarTranslatingState(false);
   }
 
   if (failures.length > 0) {
@@ -203,6 +229,16 @@ function registerContextMenus(id, chromeBase) {
         l10nID: "zotero-antigravity-menu-submenu",
         icon: iconUri,
         menus: [
+          {
+            menuType: "menuitem",
+            l10nID: "zotero-antigravity-menu-preview-translate",
+            onCommand: (_event, context) => {
+              const item = (context && context.items && context.items[0]) || getSelectedPrimaryItem();
+              if (item) {
+                Zotero.Antigravity.SidebarUI.openTabForItem(item, "translation", { autoPreviewExtract: true });
+              }
+            },
+          },
           {
             menuType: "menuitem",
             l10nID: "zotero-antigravity-menu-open-translation",
@@ -319,6 +355,41 @@ function injectLibraryToolbarButton(window) {
   try {
     if (!window || !window.document) return;
     const doc = window.document;
+
+    if (!doc.getElementById("zotero-antigravity-tb-style")) {
+      const style = doc.createElementNS("http://www.w3.org/1999/xhtml", "style");
+      style.id = "zotero-antigravity-tb-style";
+      style.textContent = `
+        #zotero-antigravity-tb-translate {
+          min-width: 28px !important;
+          height: 26px !important;
+          padding: 3px 6px !important;
+          margin: 0 2px !important;
+          border-radius: 5px !important;
+          cursor: pointer !important;
+          transition: background-color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease !important;
+        }
+        #zotero-antigravity-tb-translate:hover {
+          background-color: rgba(37, 99, 235, 0.16) !important;
+          box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.45) !important;
+        }
+        #zotero-antigravity-tb-translate:active {
+          background-color: rgba(37, 99, 235, 0.28) !important;
+          transform: scale(0.95) !important;
+        }
+        #zotero-antigravity-tb-translate[data-translating="true"] {
+          background-color: rgba(37, 99, 235, 0.24) !important;
+          box-shadow: inset 0 0 0 1.5px #2563eb !important;
+          animation: ag-tb-pulse 1.1s ease-in-out infinite !important;
+        }
+        @keyframes ag-tb-pulse {
+          0%, 100% { opacity: 1; }
+          50% { opacity: 0.45; }
+        }
+      `;
+      (doc.head || doc.documentElement).appendChild(style);
+    }
+
     if (doc.getElementById("zotero-antigravity-tb-translate")) return;
     const toolbar = doc.getElementById("zotero-items-toolbar");
     if (!toolbar) return;
@@ -326,9 +397,11 @@ function injectLibraryToolbarButton(window) {
     const btn = doc.createXULElement ? doc.createXULElement("toolbarbutton") : doc.createElement("button");
     btn.id = "zotero-antigravity-tb-translate";
     btn.className = "zotero-tb-button";
-    btn.setAttribute("label", "Antigravity 翻译");
     btn.setAttribute("tooltiptext", "Antigravity：一键翻译文献库中选中的文献");
-    const iconUri = (Zotero.Antigravity && Zotero.Antigravity.chromeURI ? Zotero.Antigravity.chromeURI : pluginRootURI + "chrome/content/") + "icons/antigravity.svg";
+    const iconUri =
+      (Zotero.Antigravity && Zotero.Antigravity.chromeURI
+        ? Zotero.Antigravity.chromeURI
+        : pluginRootURI + "chrome/content/") + "icons/antigravity.svg";
     btn.setAttribute("image", iconUri);
     btn.style.listStyleImage = `url("${iconUri}")`;
     btn.addEventListener("command", () => {
@@ -342,8 +415,12 @@ function injectLibraryToolbarButton(window) {
 
 function removeLibraryToolbarButton(window) {
   try {
-    const btn = window && window.document && window.document.getElementById("zotero-antigravity-tb-translate");
+    const doc = window && window.document;
+    if (!doc) return;
+    const btn = doc.getElementById("zotero-antigravity-tb-translate");
     if (btn) btn.remove();
+    const st = doc.getElementById("zotero-antigravity-tb-style");
+    if (st) st.remove();
   } catch (_e) {
     // ignore
   }

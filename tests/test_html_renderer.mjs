@@ -110,3 +110,35 @@ test("Holistic batching keeps normal paper in 1 single pass and parses [Pxxxx] t
   assert.equal(parsed.get("P0002"), "第一段完整逐字译文。");
   assert.equal(parsed.get("P0003"), "第二段完整逐字译文。");
 });
+
+test("Main Figure is placed right next to the first discussing prose paragraph rather than dumped at the end", () => {
+  const html = AG.HtmlRenderer.renderTranslatedHtml({
+    title: "Near-Prose Figure Placement Test",
+    meta: { parentItemKey: "ITEM02", model: "gemini-4-neon-high" },
+    paragraphs: [
+      { id: "P0001", page: 1, isHeading: true, en: "Results", zh: "结果" },
+      { id: "P0002", page: 1, en: "Pupil size tracked sleep substates closely (Fig. 1a).", zh: "瞳孔大小紧密追踪睡眠亚状态（Fig. 1a）。" },
+      { id: "P0003", page: 2, en: "Next we analyzed hippocampal ripples in detail.", zh: "接下来我们详细分析了海马尖波涟漪。" },
+      { id: "P0004", page: 5, isCaption: true, figureLabel: "Fig. 1", en: "Fig. 1 | Pupil dynamics during sleep.", zh: "Fig. 1 | 睡眠期间的瞳孔动态。" },
+    ],
+    figures: [
+      {
+        id: "FIG_01",
+        label: "Fig. 1",
+        isMainFigure: true,
+        page: 5,
+        captionParagraphId: "P0004",
+        afterParagraphId: "P0004",
+        dataUri: "data:image/png;base64,iVBORw0KGgo=",
+      },
+    ],
+  });
+
+  const idxDiscuss = html.indexOf("瞳孔大小紧密追踪睡眠亚状态");
+  const idxFigPlate = html.indexOf('id="fig-fig_01"');
+  const idxNextPara = html.indexOf("接下来我们详细分析了海马尖波涟漪");
+  assert.ok(idxDiscuss > 0 && idxFigPlate > idxDiscuss && idxFigPlate < idxNextPara, "Main Fig. 1 must appear immediately after P0002 and before P0003");
+  // Caption must be bundled with Fig. 1 and NOT duplicated later
+  const capMatches = html.match(/睡眠期间的瞳孔动态/g) || [];
+  assert.equal(capMatches.length, 1);
+});

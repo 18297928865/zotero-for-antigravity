@@ -43,19 +43,23 @@ class TestAntigravityBridge(unittest.TestCase):
             pdf_path = tmp / "sample_paper.pdf"
 
             doc = fitz.open()
-            # Page 1: Title + 2-column body + real vector graphic + Figure 1 caption
+            # Page 1: Running header + Title + 2-column body (with broken cross-col paragraph) + vector figure WITH axis labels + footnote
             p1 = doc.new_page(width=595, height=842)
+            p1.insert_text((50, 28), "Nature | Vol 637 | 30 January 2025 | 1161", fontsize=8)
             p1.insert_text((60, 60), "Circadian Regulation in Mammalian Cortex", fontsize=16)
+            p1.insert_text((60, 76), "https://doi.org/10.1038/s41586-024-08340-w", fontsize=8)
+            p1.insert_text((60, 86), "Received: 25 March 2024", fontsize=8)
 
-            # Left column
+            # Left column (ends mid-sentence to test cross-column merge)
             p1.insert_textbox(fitz.Rect(50, 100, 280, 210), "Introduction\nThis is the left column introduction paragraph describing circadian timing.", fontsize=10)
-            p1.insert_textbox(fitz.Rect(50, 220, 280, 320), "Left column second paragraph with detailed experimental conditions.", fontsize=10)
+            p1.insert_textbox(fitz.Rect(50, 220, 280, 320), "A candidate mechanism for memory consolidation is the reactivation of", fontsize=10)
 
-            # Right column
-            p1.insert_textbox(fitz.Rect(310, 100, 545, 210), "Results\nRight column results start after the left column finishes.", fontsize=10)
-            p1.insert_textbox(fitz.Rect(310, 220, 545, 320), "Right column second paragraph referencing Figure 1 and Table 1.", fontsize=10)
+            # Right column (continues sentence from left column)
+            p1.insert_textbox(fitz.Rect(310, 100, 545, 160), "neural ensembles during sleep in cortical circuits.", fontsize=10)
+            p1.insert_textbox(fitz.Rect(310, 175, 545, 250), "Results\nRight column results start after the left column finishes.", fontsize=10)
+            p1.insert_textbox(fitz.Rect(310, 260, 545, 330), "Right column second paragraph referencing Figure 1 and Table 1.", fontsize=10)
 
-            # Draw a real chart/graphic above Figure 1 caption
+            # Draw a real chart/graphic WITH interior axis labels (must be filtered out!)
             shape = p1.new_shape()
             shape.draw_rect(fitz.Rect(80, 380, 500, 560))
             for i in range(8):
@@ -63,10 +67,26 @@ class TestAntigravityBridge(unittest.TestCase):
             shape.finish(color=(0.1, 0.3, 0.7), width=2)
             shape.commit()
 
+            # Interior figure text pollution that MUST NOT enter translated body
+            p1.insert_text((95, 405), "Ripple amplitude", fontsize=9)
+            p1.insert_text((220, 405), "Prediction ****", fontsize=9)
+            p1.insert_text((360, 405), "Pupil size", fontsize=9)
+            p1.insert_text((110, 460), "GLM", fontsize=9)
+            p1.insert_text((160, 490), "X", fontsize=12)
+            p1.insert_text((95, 545), "0.2", fontsize=8)
+            p1.insert_text((140, 545), "-0.1", fontsize=8)
+
             p1.insert_textbox(
                 fitz.Rect(80, 575, 515, 650),
                 "Figure 1. Representative circadian firing traces across light-dark cycles in wild-type mice.",
                 fontsize=10,
+            )
+
+            # Page 1 affiliation footnote (must be filtered out)
+            p1.insert_textbox(
+                fitz.Rect(50, 775, 540, 820),
+                "1Department of Neurobiology and Behavior, Cornell University, Ithaca, NY, USA.",
+                fontsize=7.5,
             )
 
             # Page 2: Discussion + Acknowledgments + Funding + Competing Interests + References
@@ -80,6 +100,11 @@ class TestAntigravityBridge(unittest.TestCase):
             p2.insert_textbox(fitz.Rect(50, 420, 540, 450), "The authors declare no competing interests.", fontsize=10)
             p2.insert_textbox(fitz.Rect(50, 480, 540, 510), "References", fontsize=12)
             p2.insert_textbox(fitz.Rect(50, 520, 540, 620), "1. Takahashi JS. Transcriptional architecture of the mammalian circadian clock. Nat Rev Genet 2017.", fontsize=9)
+
+            # Page 3: Nature Portfolio Reporting Summary appendix (must stop extraction)
+            p3 = doc.new_page(width=595, height=842)
+            p3.insert_text((50, 50), "nature portfolio | reporting summary", fontsize=10)
+            p3.insert_textbox(fitz.Rect(50, 90, 540, 180), "Field-specific reporting checklist that should not be translated.", fontsize=10)
 
             doc.save(str(pdf_path))
             doc.close()
@@ -97,21 +122,38 @@ class TestAntigravityBridge(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             joined = "\n".join(p["text"] for p in res["paragraphs"])
 
-            # Verify 2-column reading order: left column paragraphs precede right column paragraphs
+            # Verify 2-column reading order & cross-column broken paragraph merge
             self.assertLess(joined.index("left column introduction"), joined.index("Right column results"))
-            self.assertLess(joined.index("Left column second"), joined.index("Right column results"))
+            self.assertIn("reactivation of neural ensembles during sleep", joined)
 
-            # Verify backmatter & references are excluded
-            self.assertNotIn("imaging core facility", joined)
-            self.assertNotIn("A.B. designed the study", joined)
-            self.assertNotIn("no competing interests", joined)
-            self.assertNotIn("Takahashi JS", joined)
+            # Verify figure-interior labels, running headers, DOI, footnotes, and Reporting Summary are EXCLUDED
+            for forbidden in [
+                "Ripple amplitude",
+                "Prediction ****",
+                "Pupil size",
+                "GLM",
+                "Vol 637",
+                "doi.org/10.1038",
+                "Received: 25 March",
+                "Cornell University",
+                "Field-specific reporting",
+                "imaging core facility",
+                "A.B. designed the study",
+                "no competing interests",
+                "Takahashi JS",
+            ]:
+                self.assertNotIn(forbidden, joined, f"Noise leaked into body: {forbidden}")
+
+            # Verify no single-letter heading like "X"
+            headings = [p["text"] for p in res["paragraphs"] if p.get("isHeading")]
+            self.assertNotIn("X", headings)
             self.assertIn("robust mechanism in vivo", joined)
 
-            # Verify Figure 1 was extracted and saved on disk
+            # Verify Figure 1 was extracted and marked as main figure
             self.assertEqual(len(res["figures"]), 1)
             fig = res["figures"][0]
             self.assertEqual(fig["label"], "Figure 1")
+            self.assertTrue(fig["isMainFigure"])
             self.assertTrue(Path(fig["imagePath"]).is_file())
 
 

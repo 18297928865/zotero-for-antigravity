@@ -121,22 +121,65 @@
     const figures = docData.figures || [];
     const postSummary = (docData.postSummary || "").trim();
 
-    // Map figures by anchor ID and by target paragraph ID
+    // Map figures by anchor ID and compute smart near-prose placement for Main Figures
     const figureAnchorMap = new Map();
     const figuresByParaId = new Map();
+    const relocatedCaptionIds = new Set();
+    const captionParaById = new Map();
     const unplacedFigures = [];
+
+    for (const p of paragraphs) {
+      if (p.isCaption && p.id) captionParaById.set(p.id, p);
+    }
+
+    // Helper: find first main-body paragraph mentioning a main figure (e.g., "Fig. 1", "Figure 1a")
+    function findFirstMentionParagraphId(figLabel) {
+      const m = String(figLabel || "").match(/(?:Figure|Fig\.?)\s*(\d+)/i);
+      if (!m) return null;
+      const num = m[1];
+      // Match "Fig. 1", "Fig 1", "Figure 1a", "Figs. 1" but NOT "Extended Data Fig. 1" or "Supplementary Fig. 1"
+      const re = new RegExp(`(?<!Extended\\s+Data\\s+)(?<!Supplementary\\s+)(?<!Supplemental\\s+)\\b(?:Figures?|Figs?\\.?)\\s*${num}(?![0-9])`, "i");
+      for (const p of paragraphs) {
+        if (p.isHeading || p.isCaption) continue;
+        if (re.test(p.en || "") || re.test(p.zh || "")) {
+          return p.id;
+        }
+      }
+      return null;
+    }
 
     for (const fig of figures) {
       const anchorId = "fig-" + String(fig.id || "").toLowerCase();
       const normKey = normalizeFigureKey(fig.label || "").replace(/([0-9])[a-z]$/i, "$1");
       if (normKey) figureAnchorMap.set(normKey, anchorId);
-      if (fig.afterParagraphId) {
-        if (!figuresByParaId.has(fig.afterParagraphId)) {
-          figuresByParaId.set(fig.afterParagraphId, []);
+
+      const isExtended = /(?:extended\s+data|supplementary|supplemental)/i.test(fig.label || "");
+      const isMain = fig.isMainFigure !== undefined ? Boolean(fig.isMainFigure) : !isExtended;
+      const capPid = fig.captionParagraphId || fig.afterParagraphId || null;
+      const capPara = capPid ? captionParaById.get(capPid) : null;
+
+      let targetPid = fig.afterParagraphId || null;
+      let bundledCaptionPara = null;
+
+      if (isMain) {
+        const mentionPid = findFirstMentionParagraphId(fig.label);
+        if (mentionPid) {
+          targetPid = mentionPid;
+          if (capPara) {
+            bundledCaptionPara = capPara;
+            relocatedCaptionIds.add(capPara.id);
+          }
         }
-        figuresByParaId.get(fig.afterParagraphId).push({ ...fig, anchorId });
+      }
+
+      const figObj = { ...fig, anchorId, bundledCaptionPara };
+      if (targetPid) {
+        if (!figuresByParaId.has(targetPid)) {
+          figuresByParaId.set(targetPid, []);
+        }
+        figuresByParaId.get(targetPid).push(figObj);
       } else {
-        unplacedFigures.push({ ...fig, anchorId });
+        unplacedFigures.push(figObj);
       }
     }
 
@@ -147,6 +190,12 @@
     for (let i = 0; i < paragraphs.length; i++) {
       const p = paragraphs[i];
       const pid = p.id || `P${String(i + 1).padStart(4, "0")}`;
+
+      // If this caption was relocated into its near-prose Main Figure block, skip duplicate at old position
+      if (relocatedCaptionIds.has(pid)) {
+        continue;
+      }
+
       const zhHtml = linkFigureReferences(sanitizeAcademicProseToHtml(p.zh || ""), figureAnchorMap);
       const enHtml = escapeHtml(p.en || "");
       const pageBadge = p.page ? `p.${p.page}` : "";
@@ -165,10 +214,10 @@
             `</section>`
         );
       } else if (p.isCaption) {
-        // Place figure image immediately BEFORE its caption if anchored here
+        // Non-relocated caption (e.g. Extended Data Fig. N): render plate right before caption
         const attachedFigs = figuresByParaId.get(pid) || [];
         for (const fig of attachedFigs) {
-          bodyChunks.push(renderFigurePlate(fig));
+          bodyChunks.push(renderFigurePlate(fig, figureAnchorMap));
         }
         bodyChunks.push(
           `<div class="ag-para ag-caption" data-pid="${escapeHtml(pid)}" data-page="${escapeHtml(p.page || "")}">` +
@@ -183,15 +232,16 @@
             `<details class="ag-orig"><summary>原文对照 (${escapeHtml(pageBadge)})</summary><div class="ag-en">${enHtml}</div></details>` +
             `</div>`
         );
+        // Main Figures referenced in this paragraph appear RIGHT HERE immediately after the prose!
         const attachedFigs = figuresByParaId.get(pid) || [];
         for (const fig of attachedFigs) {
-          bodyChunks.push(renderFigurePlate(fig));
+          bodyChunks.push(renderFigurePlate(fig, figureAnchorMap));
         }
       }
     }
 
     for (const fig of unplacedFigures) {
-      bodyChunks.push(renderFigurePlate(fig));
+      bodyChunks.push(renderFigurePlate(fig, figureAnchorMap));
     }
 
     // Post-translation summary/audit strictly placed at the very bottom
@@ -471,13 +521,26 @@
 </html>`;
   }
 
-  function renderFigurePlate(fig) {
+  function renderFigurePlate(fig, figureAnchorMap) {
     const src = fig.dataUri || fig.imageSrc || "";
-    if (!src) return "";
+    const capPara = fig.bundledCaptionPara;
+    let capHtml = "";
+    if (capPara) {
+      const capZh = linkFigureReferences(sanitizeAcademicProseToHtml(capPara.zh || ""), figureAnchorMap);
+      const capEn = escapeHtml(capPara.en || "");
+      const pageBadge = capPara.page ? `p.${capPara.page}` : "";
+      capHtml =
+        `<div class="ag-para ag-caption" style="text-align:left;margin-top:10px;margin-bottom:0;" data-pid="${escapeHtml(capPara.id)}" data-page="${escapeHtml(capPara.page || "")}">` +
+        `<div class="ag-zh">${capZh}</div>` +
+        `<details class="ag-orig"><summary>图注原文对照 (${escapeHtml(pageBadge)})</summary><div class="ag-en">${capEn}</div></details>` +
+        `</div>`;
+    }
+    if (!src && !capHtml) return "";
     return (
       `<figure class="ag-figure-plate" id="${escapeHtml(fig.anchorId || "")}">` +
-      `<img src="${escapeHtml(src)}" alt="${escapeHtml(fig.label || "Figure")}" loading="lazy" decoding="async" />` +
+      (src ? `<img src="${escapeHtml(src)}" alt="${escapeHtml(fig.label || "Figure")}" loading="lazy" decoding="async" />` : "") +
       `<figcaption class="ag-figure-label">${escapeHtml(fig.label || "")}${fig.page ? `（原文第 ${fig.page} 页）` : ""}</figcaption>` +
+      capHtml +
       `</figure>`
     );
   }

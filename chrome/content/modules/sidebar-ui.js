@@ -34,7 +34,10 @@
     pendingImages: [], // array of disk file paths
     pendingNoteImagePath: "",
     lastLookupHit: null,
+    pendingExtraction: null, // pre-translation extracted preview for user verification
+    scrollToPage: null,
     translating: false,
+    extracting: false,
     asking: false,
   };
 
@@ -198,6 +201,37 @@
     if (uiState.translating) translateBtn.disabled = true;
     btnRow.appendChild(translateBtn);
 
+    // Pre-translation extract & inspect button (check cleaned paragraphs before calling AI)
+    const previewBtn = el(
+      doc,
+      "button",
+      {
+        type: "button",
+        className: "ag-btn",
+        onClick: async () => {
+          if (uiState.extracting || uiState.translating) return;
+          uiState.extracting = true;
+          previewBtn.disabled = true;
+          statusBar.style.display = "block";
+          statusBar.textContent = "正在提取并自动清洗待翻译文段（不消耗 AI）...";
+          try {
+            const extracted = await NS.Translator.extractPaperForReview(parentItem, {
+              presetId: presetSel.value,
+            });
+            uiState.pendingExtraction = { paperKey, extracted };
+            await renderCurrentView();
+          } catch (err) {
+            statusBar.textContent = "提取失败：" + (err && err.message ? err.message : String(err));
+          } finally {
+            uiState.extracting = false;
+            previewBtn.disabled = false;
+          }
+        },
+      },
+      uiState.extracting ? "提取中..." : "先提取检查文段"
+    );
+    btnRow.appendChild(previewBtn);
+
     const existingAtt = NS.Translator.findExistingTranslationAttachment(parentItem);
     if (existingAtt) {
       btnRow.appendChild(
@@ -213,7 +247,7 @@
               }
             },
           },
-          "打开译文附件"
+          "打开含图译文附件"
         )
       );
     }
@@ -223,6 +257,116 @@
     controls.appendChild(statusBar);
     panel.appendChild(controls);
 
+    // If user requested Pre-Translation Extraction Inspection, render interactive review panel FIRST!
+    if (uiState.pendingExtraction && uiState.pendingExtraction.paperKey === paperKey) {
+      const ext = uiState.pendingExtraction.extracted;
+      const rep = ext.parsed.extractionReport || {};
+      const batches = NS.Translator.buildHolisticBatches(ext.parsed.paragraphs, Number(settings.maxChunkChars || 95000));
+
+      const reviewCard = el(doc, "div", { className: "ag-summary-card" });
+      reviewCard.appendChild(el(doc, "h4", {}, "译前文段清洗检查（确认无误后再调用 AI）"));
+      reviewCard.appendChild(
+        el(
+          doc,
+          "div",
+          { className: "ag-pre-wrap", style: "font-size:11.5px;margin-bottom:8px;" },
+          `• 保留纯净段落：${ext.parsed.paragraphs.length} 段（约 ${ext.parsed.totalChars} 字符）\n` +
+            `• 已自动剔除：图内文字 ${rep.removedFigureText || 0} 处 · 页眉/脚注 ${rep.removedHeaderFooter || 0} 处 · 噪点 ${rep.removedNoiseFragments || 0} 处\n` +
+            `• 自动合并跨栏断段：${rep.mergedContinuations || 0} 处\n` +
+            `• 主图 ${rep.mainFigures || 0} 张（译文附件中将自动紧邻对应正文放置） · 附表/附图 ${rep.extendedFigures || 0} 张\n` +
+            `• 预计翻译批次数：${batches.length} 批${batches.length === 1 ? "（整篇一次性翻译，不拆分）" : ""}`
+        )
+      );
+
+      const reviewBtns = el(doc, "div", { className: "ag-btn-row", style: "margin-bottom:8px;" });
+      const confirmBtn = el(
+        doc,
+        "button",
+        {
+          type: "button",
+          className: "ag-btn ag-btn-primary",
+          onClick: async () => {
+            if (uiState.translating) return;
+            uiState.translating = true;
+            confirmBtn.disabled = true;
+            statusBar.style.display = "block";
+            statusBar.textContent = "已确认文段，正在开始整篇翻译...";
+            try {
+              await NS.Translator.translatePaperItem(parentItem, {
+                presetId: presetSel.value,
+                extracted: ext,
+                onProgress: (msg) => {
+                  statusBar.textContent = msg;
+                },
+              });
+              uiState.pendingExtraction = null;
+              await renderCurrentView();
+            } catch (err) {
+              statusBar.textContent = "翻译失败：" + (err && err.message ? err.message : String(err));
+            } finally {
+              uiState.translating = false;
+              confirmBtn.disabled = false;
+            }
+          },
+        },
+        "确认无误，开始翻译"
+      );
+      reviewBtns.appendChild(confirmBtn);
+      reviewBtns.appendChild(
+        el(
+          doc,
+          "button",
+          {
+            type: "button",
+            className: "ag-btn",
+            onClick: () => {
+              uiState.pendingExtraction = null;
+              renderCurrentView();
+            },
+          },
+          "关闭检查"
+        )
+      );
+      reviewCard.appendChild(reviewBtns);
+
+      const previewList = el(doc, "div", { className: "ag-trans-list", style: "max-height:42vh;" });
+      ext.parsed.paragraphs.forEach((p, idx) => {
+        const row = el(doc, "div", { className: "ag-trans-item" });
+        const head = el(doc, "div", { className: "ag-trans-meta", style: "margin-top:0;justify-content:space-between;" });
+        const badge = p.isHeading ? "标题" : p.isCaption ? `图注 ${p.figureLabel || ""}` : "正文";
+        head.appendChild(el(doc, "span", {}, `${p.id} · p.${p.page} · ${badge}`));
+        head.appendChild(
+          el(
+            doc,
+            "button",
+            {
+              type: "button",
+              className: "ag-link-btn",
+              onClick: () => {
+                ext.parsed.paragraphs.splice(idx, 1);
+                ext.parsed.totalChars = ext.parsed.paragraphs.reduce((a, x) => a + (x.text || "").length, 0);
+                renderCurrentView();
+              },
+            },
+            "× 剔除此段"
+          )
+        );
+        row.appendChild(head);
+        row.appendChild(
+          el(
+            doc,
+            "div",
+            { style: "font-size:11.5px;margin-top:3px;opacity:0.9;" },
+            (p.text || "").slice(0, 220) + ((p.text || "").length > 220 ? "…" : "")
+          )
+        );
+        previewList.appendChild(row);
+      });
+      reviewCard.appendChild(previewList);
+      panel.appendChild(reviewCard);
+      return;
+    }
+
     const alignment = await NS.MemoryManager.loadAlignment(paperKey);
     if (!alignment) {
       panel.appendChild(
@@ -230,7 +374,7 @@
           doc,
           "div",
           { className: "ag-hint-card" },
-          "尚未翻译本文献。点击上方「一键翻译全文」后：\n• 自动按全文整体语境逐字翻译（跳过参考文献、致谢、贡献与利益冲突）\n• 自动截取论文插图并嵌入对应位置\n• 自动作为附件存入当前文献\n• 后续在 PDF 或译文中划词时，直接本地零 AI 毫秒级对照显示！"
+          "尚未翻译本文献。你可以：\n• 点击「先提取检查文段」核验清洗后的正文再翻译\n• 或直接点击「一键翻译全文」\n\n边栏对照模式仅展示纯净中文文字（不放图片），方便在左侧看原 PDF 图表、右侧高效对照中文译文！"
         )
       );
       return;
@@ -259,30 +403,39 @@
       panel.appendChild(banner);
     }
 
-    // Fast local filter input inside translated view
+    // Pure-text mode bar: search + quick page filter/jump (NO images in sidebar for clean side-by-side PDF reading!)
+    const filterRow = el(doc, "div", { className: "ag-btn-row" });
     const searchInput = el(doc, "input", {
       type: "search",
       className: "ag-input",
-      placeholder: "筛选译文或英文关键词（本地检索）...",
+      style: "flex:1;",
+      placeholder: "筛选纯文字译文/英文关键词...",
     });
-    panel.appendChild(searchInput);
+    const pageSet = Array.from(new Set((alignment.paragraphs || []).map((p) => p.page).filter(Boolean))).sort(
+      (a, b) => a - b
+    );
+    const pageSel = el(doc, "select", { className: "ag-select ag-select-sm", style: "width:auto;min-width:74px;" });
+    pageSel.appendChild(el(doc, "option", { value: "" }, "全部页"));
+    for (const pg of pageSet) {
+      const opt = el(doc, "option", { value: String(pg) }, `第 ${pg} 页`);
+      if (uiState.scrollToPage && Number(uiState.scrollToPage) === pg) opt.selected = true;
+      pageSel.appendChild(opt);
+    }
+    filterRow.appendChild(searchInput);
+    filterRow.appendChild(pageSel);
+    panel.appendChild(filterRow);
 
     const listEl = el(doc, "div", { className: "ag-trans-list" });
     panel.appendChild(listEl);
 
-    const figuresByPara = new Map();
-    for (const fig of alignment.figures || []) {
-      if (!fig.afterParagraphId) continue;
-      if (!figuresByPara.has(fig.afterParagraphId)) figuresByPara.set(fig.afterParagraphId, []);
-      figuresByPara.get(fig.afterParagraphId).push(fig);
-    }
-
-    const renderList = (query) => {
+    const renderList = (query, pageFilter) => {
       listEl.replaceChildren();
       const q = String(query || "").trim().toLowerCase();
+      const pf = pageFilter ? Number(pageFilter) : null;
       const paras = alignment.paragraphs || [];
 
       for (const p of paras) {
+        if (pf && Number(p.page) !== pf) continue;
         if (q && !(p.zh || "").toLowerCase().includes(q) && !(p.en || "").toLowerCase().includes(q)) {
           continue;
         }
@@ -294,11 +447,13 @@
           "data-pid": p.id,
         });
 
+        // Clean pure-text display (NO images in sidebar when reading alongside original PDF!)
         const zhDiv = el(doc, "div", { className: "ag-trans-zh" }, p.zh || "");
         card.appendChild(zhDiv);
 
         const metaRow = el(doc, "div", { className: "ag-trans-meta" });
-        metaRow.appendChild(el(doc, "span", {}, `${p.id} · p.${p.page || "?"}`));
+        const roleTag = p.isCaption && p.figureLabel ? ` · ${p.figureLabel} 图注` : "";
+        metaRow.appendChild(el(doc, "span", {}, `${p.id} · p.${p.page || "?"}${roleTag}`));
 
         const enBox = el(doc, "div", { className: "ag-trans-en", style: "display:none;" }, p.en || "");
         metaRow.appendChild(
@@ -337,71 +492,9 @@
         card.appendChild(metaRow);
         card.appendChild(enBox);
         listEl.appendChild(card);
-
-        // Render attached figure card lazily if present
-        const figs = figuresByPara.get(p.id) || [];
-        for (const fig of figs) {
-          const figCard = el(doc, "div", { className: "ag-fig-card" });
-          figCard.appendChild(
-            el(doc, "div", { className: "ag-fig-title" }, `${fig.label || fig.id} (p.${fig.page})`)
-          );
-          if (fig.imagePath) {
-            const img = el(doc, "img", {
-              src: "file:///" + String(fig.imagePath).replace(/\\/g, "/"),
-              loading: "lazy",
-              decoding: "async",
-              className: "ag-fig-thumb",
-            });
-            figCard.appendChild(img);
-          }
-          const figBtns = el(doc, "div", { className: "ag-btn-row" });
-          figBtns.appendChild(
-            el(
-              doc,
-              "button",
-              {
-                type: "button",
-                className: "ag-link-btn",
-                onClick: () => {
-                  attachSelectionToQA({
-                    parentItem,
-                    selectedText: fig.caption || fig.label,
-                    imagePath: fig.imagePath,
-                    page: fig.page,
-                  });
-                },
-              },
-              "用此图问 AI"
-            )
-          );
-          figBtns.appendChild(
-            el(
-              doc,
-              "button",
-              {
-                type: "button",
-                className: "ag-link-btn",
-                onClick: async () => {
-                  await NS.NotesService.addImageNote(parentItem, {
-                    imagePath: fig.imagePath,
-                    title: fig.label || "论文插图",
-                    caption: fig.caption || "",
-                    page: fig.page,
-                    targetNoteId: "new",
-                  });
-                  statusBar.style.display = "block";
-                  statusBar.textContent = `已将 ${fig.label} 保存为图片笔记！`;
-                },
-              },
-              "存图片笔记"
-            )
-          );
-          figCard.appendChild(figBtns);
-          listEl.appendChild(figCard);
-        }
       }
 
-      if (alignment.postSummary && !q) {
+      if (alignment.postSummary && !q && !pf) {
         const sumCard = el(doc, "div", { className: "ag-summary-card" });
         sumCard.appendChild(el(doc, "h4", {}, "文末汇报总结与核心要点"));
         sumCard.appendChild(el(doc, "div", { className: "ag-pre-wrap" }, alignment.postSummary));
@@ -409,8 +502,12 @@
       }
     };
 
-    searchInput.addEventListener("input", () => renderList(searchInput.value));
-    renderList("");
+    searchInput.addEventListener("input", () => renderList(searchInput.value, pageSel.value));
+    pageSel.addEventListener("change", () => {
+      uiState.scrollToPage = pageSel.value ? Number(pageSel.value) : null;
+      renderList(searchInput.value, pageSel.value);
+    });
+    renderList("", pageSel.value);
   }
 
   // ===========================================================================
@@ -1030,11 +1127,48 @@
     }
   }
 
-  function openTabForItem(item, tabId) {
-    uiState.currentParentItem = resolveRegularParent(item);
-    uiState.currentPaperKey = uiState.currentParentItem ? uiState.currentParentItem.key : null;
+  function openTabForItem(item, tabId, opts = {}) {
+    const parent = resolveRegularParent(item);
+    uiState.currentParentItem = parent;
+    uiState.currentPaperKey = parent ? parent.key : null;
     uiState.activeTab = tabId || "translation";
+    if (opts.scrollToPage !== undefined) {
+      uiState.scrollToPage = opts.scrollToPage;
+    }
+    if (opts.autoPreviewExtract && parent) {
+      NS.Translator.extractPaperForReview(parent)
+        .then((extracted) => {
+          uiState.pendingExtraction = { paperKey: parent.key, extracted };
+          renderCurrentView();
+        })
+        .catch(() => renderCurrentView());
+      return;
+    }
     renderCurrentView();
+  }
+
+  function openAndFocusSidebar(item, tabId, opts = {}) {
+    openTabForItem(item, tabId, opts);
+    try {
+      const win = Zotero.getMainWindow();
+      const doc = win && win.document;
+      if (!doc) return;
+      // Focus & scroll to our Antigravity section inside Zotero's right Item Pane / Context Pane
+      const sidenavBtns = doc.querySelectorAll(
+        `item-pane-sidenav button[data-pane-id="${PANE_ID}"], item-pane-sidenav [data-section-id="${PANE_ID}"], [data-pane-id="${PANE_ID}"]`
+      );
+      for (const b of sidenavBtns) {
+        if (typeof b.click === "function") {
+          b.click();
+          break;
+        }
+      }
+      if (uiState.bodyEl && typeof uiState.bodyEl.scrollIntoView === "function") {
+        uiState.bodyEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    } catch (_e) {
+      // non-fatal
+    }
   }
 
   function registerSection(pluginID) {
@@ -1106,5 +1240,6 @@
     highlightLookupResult,
     refreshActiveSidebar,
     openTabForItem,
+    openAndFocusSidebar,
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

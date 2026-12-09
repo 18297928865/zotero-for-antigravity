@@ -151,7 +151,7 @@
     lastModelCheckAt: 0,
     maxCachedPapersInRam: 2,
     figureDpi: 150,
-    maxChunkChars: 36000, // Keep papers holistic: whole paper in 1 pass when <=36k chars, else 2-3 macro-sections
+    maxChunkChars: 95000, // Whole paper in 1 single holistic pass for 99% of academic papers (zero fragmentation!)
     autoAttachTranslation: true,
     providers: DEFAULT_PROVIDERS,
     presets: DEFAULT_PRESETS,

@@ -114,7 +114,46 @@ SKIP_SECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("author_contributions", re.compile(r"^\s*(?:\d+\.?\s+)?(author\s+contributions?|contributions?|credit\s+authorship.*|作者贡献)\s*$", re.I)),
     ("funding", re.compile(r"^\s*(?:\d+\.?\s+)?(funding|financial\s+support|grant\s+support|sources?\s+of\s+funding|经费.*|基金.*)\s*$", re.I)),
     ("competing_interests", re.compile(r"^\s*(?:\d+\.?\s+)?(competing\s+interests?|conflicts?\s+of\s+interest|declaration\s+of\s+(?:competing\s+)?interests?|disclosure\s+statement|利益冲突)\s*$", re.I)),
+    ("additional_info", re.compile(r"^\s*(?:additional\s+information|peer\s+review\s+information|reprints\s+and\s+permissions|publisher['’]?s\s+note|reporting\s+summary|nature\s+portfolio\s*\|\s*reporting\s+summary)\s*$", re.I)),
 ]
+
+# Running journal headers/footers, publisher metadata lines, and affiliation footnotes
+HEADER_FOOTER_LINE_RE = re.compile(
+    r"^(?:"
+    r"(?:\d+\s*\|\s*)?(?:Nature|Science|Cell|Neuron|Nature\s+\w+|Cell\s+\w+|PNAS|eLife|PLOS\s+\w+)\s*\|.*"
+    r"|https?://doi\.org/\S+"
+    r"|doi:\s*10\.\d+/\S+"
+    r"|(?:Received|Accepted|Published(?:\s+online)?|Revised)\s*:\s*\d+.*"
+    r"|Check\s+for\s+updates"
+    r"|©\s*(?:The\s+Author|20\d\d|19\d\d).*"
+    r"|Open\s+Access\s+This\s+article\s+is\s+licensed.*"
+    r"|Online\s+content"
+    r"|Article\s*$"
+    r"|nature\s+portfolio\s*\|\s*reporting\s+summary.*"
+    r")$",
+    re.I,
+)
+
+FOOTNOTE_AFFILIATION_RE = re.compile(
+    r"^(?:"
+    r"\d+\s*(?:Department|Institute|Center|Centre|School|Faculty|Division|Laboratory|Lab\b|University|College|Hospital|Howard\s+Hughes|Max\s+Planck|MRC\b).*"
+    r"|[✉*†‡§]\s*(?:e-?mail|correspond|present\s+address|these\s+authors\s+contributed).*"
+    r"|\d+\s*These\s+authors\s+contributed\s+equally.*"
+    r")$",
+    re.I,
+)
+
+# Pure numeric / statistical star / axis-tick / single-letter panel-label noise
+PURE_NOISE_RE = re.compile(
+    r"^(?:"
+    r"[\d\s.,+\-\u2010-\u2015\u2212*/=%<>()\[\]±×·°:;|~^]+"
+    r"|[a-zA-Z](?:\s+[a-zA-Z]){0,5}"
+    r"|(?:[a-zA-Z]\s+)?\*+(?:\s+\*+)*"
+    r"|(?:[\d.\-\u2013\u2212]+\s+){1,8}\*+"
+    r"|(?:n\.?s\.?|P\s*[<=>]\s*[\d.eE\-]+|r\s*=\s*[\d.\-]+)"
+    r")$",
+    re.I,
+)
 
 # Complete figure caption regex: captures Extended Data Fig./Figure N, Supplementary Fig./Figure N, Figure/Fig. N
 # Deliberately excludes "Table N"
@@ -138,16 +177,140 @@ SECTION_HEADING_RE = re.compile(
 
 
 def _normalize_text(raw: str) -> str:
-    """Clean hyphenated line breaks and excess whitespace while preserving paragraph structure."""
+    """Clean PUA PDF math glyph garbage, hyphenated line breaks, and excess whitespace."""
     if not raw:
         return ""
     text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    # Strip Private-Use-Area PDF font glyphs (e.g., \uf8f8 \uf8f7) and replacement chars
+    text = re.sub(r"[\ue000-\uf8ff\ufffd]", "", text)
+    # Normalize unicode thin/en/em/non-breaking spaces to normal ASCII space
+    text = re.sub(r"[\u00a0\u2000-\u200b\u202f\u205f\u3000]", " ", text)
     # Rejoin soft hyphenation across line breaks (e.g., "neuro-\nplasticity" -> "neuroplasticity")
     text = re.sub(r"([A-Za-z])-\n([a-z])", r"\1\2", text)
     # Collapse single line wraps inside a block into spaces
     text = re.sub(r"[ \t]*\n[ \t]*", " ", text)
     text = re.sub(r"[ \t]{2,}", " ", text)
     return text.strip()
+
+
+def _is_figure_caption_block(text: str, is_bold: bool = False) -> tuple[bool, str | None]:
+    if not text or re.match(r"^\s*(?:Extended\s+Data\s+|Supplementary\s+)?Table\s+\d+", text, re.I):
+        return (False, None)
+    fig_match = FIGURE_CAPTION_RE.match(text)
+    if not fig_match:
+        return (False, None)
+    candidate_label = re.sub(r"\s+", " ", fig_match.group(1)).strip()
+    rest = fig_match.group(2).strip()
+    has_punct_sep = bool(
+        re.match(
+            r"^\s*(?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?(?:Figure|Fig\.?)\s+[S]?\d+\s*[\.:\|\-\u2013\u2014]",
+            text,
+            re.I,
+        )
+    )
+    if (
+        has_punct_sep
+        or (is_bold and len(rest) > 15)
+        or (
+            len(rest) > 25
+            and not re.match(
+                r"^(?:shows|illustrates|demonstrates|depicts|presents|summarizes|compares|displays|reveals)\b",
+                rest,
+                re.I,
+            )
+        )
+    ):
+        return (True, candidate_label)
+    return (False, None)
+
+
+def _is_valid_heading(text: str, max_font: float, median_font: float, is_bold: bool) -> bool:
+    if not text or len(text) < 4 or len(text) > 130:
+        return False
+    if text.endswith("."):
+        return False
+    if PURE_NOISE_RE.match(text):
+        return False
+    if HEADER_FOOTER_LINE_RE.match(text) or FOOTNOTE_AFFILIATION_RE.match(text):
+        return False
+    # Must contain at least 3 letters or 2 CJK characters and not be p-value stars / formula fragments
+    alpha_count = len(re.findall(r"[A-Za-z\u4e00-\u9fff]", text))
+    if alpha_count < 3:
+        return False
+    if "*" in text or "=" in text or "∑" in text or "∏" in text:
+        return False
+    if SECTION_HEADING_RE.match(text):
+        return True
+    if (max_font >= median_font * 1.12 or is_bold) and not re.match(r"^[\d\W]+", text):
+        return True
+    return False
+
+
+def _block_overlaps_figure(bbox: tuple[float, float, float, float], fig_zones: list[Any], fitz_mod: Any) -> bool:
+    if not fig_zones:
+        return False
+    r = fitz_mod.Rect(bbox)
+    area = max(r.width * r.height, 1.0)
+    cx = (r.x0 + r.x1) * 0.5
+    cy = (r.y0 + r.y1) * 0.5
+    for z in fig_zones:
+        if z.x0 <= cx <= z.x1 and z.y0 <= cy <= z.y1:
+            return True
+        inter = r & z
+        if not inter.is_empty and (inter.width * inter.height) / area >= 0.42:
+            return True
+    return False
+
+
+def _is_orphan_figure_label_noise(text: str, is_heading: bool, is_caption: bool) -> bool:
+    """Catch stray figure axis labels / short fragments sitting just outside a graphic bbox."""
+    if is_heading or is_caption:
+        return False
+    clean = text.strip()
+    if not clean:
+        return True
+    if PURE_NOISE_RE.match(clean):
+        return True
+    # Drop short non-sentence axis labels (e.g. "Ripple amplitude", "Pupil size", "Ablated model", "GLM")
+    if len(clean) < 38 and not re.search(r"[.!?。！？:;]$", clean):
+        words = clean.split()
+        # Allow genuine short title/author lines only if > 4 words with sentence verbs; drop short 1-4 word labels
+        if len(words) <= 5 and not re.search(r"\b(?:is|are|was|were|has|have|had|can|will|show|shows|showed|found|observed|suggest|indicate|demonstrate)\b", clean, re.I):
+            return True
+    return False
+
+
+def _merge_broken_paragraphs(paragraphs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Rejoin body paragraphs split across column breaks or page breaks."""
+    if not paragraphs:
+        return ([], 0)
+    merged: list[dict[str, Any]] = []
+    merge_count = 0
+    for p in paragraphs:
+        if (
+            merged
+            and not p["isHeading"]
+            and not p["isCaption"]
+            and not merged[-1]["isHeading"]
+            and not merged[-1]["isCaption"]
+            and p["page"] - merged[-1]["page"] <= 1
+        ):
+            prev_text = merged[-1]["text"].rstrip()
+            cur_text = p["text"].lstrip()
+            prev_unterminated = bool(prev_text) and not re.search(r"[.!?:;\"”’)\]]$", prev_text)
+            cur_starts_lower = bool(cur_text) and cur_text[0].islower()
+            if prev_unterminated and cur_starts_lower:
+                if prev_text.endswith("-") and len(prev_text) >= 2 and prev_text[-2].isalpha():
+                    merged[-1]["text"] = prev_text[:-1] + cur_text
+                else:
+                    merged[-1]["text"] = prev_text + " " + cur_text
+                merge_count += 1
+                continue
+        merged.append(p)
+    # Re-index sequentially so IDs remain clean P0001..Pnnnn
+    for idx, p in enumerate(merged, 1):
+        p["id"] = f"P{idx:04d}"
+    return (merged, merge_count)
 
 
 def _detect_skip_category(heading_text: str) -> str | None:
@@ -372,10 +535,7 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
     if importlib.util.find_spec("pymupdf") is None and importlib.util.find_spec("fitz") is None:
         return _parse_pdf_fallback_pypdf(pdf_path, skip_refs=skip_refs, skip_backmatter=skip_backmatter)
 
-    try:
-        import pymupdf as fitz
-    except ImportError:
-        import fitz
+    import pymupdf as fitz
 
     doc = fitz.open(pdf_path)
     try:
@@ -385,8 +545,17 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
         skipped_sections: list[dict[str, Any]] = []
         seen_fig_labels: set[str] = set()
 
+        stats = {
+            "rawBlocks": 0,
+            "removedFigureText": 0,
+            "removedHeaderFooter": 0,
+            "removedNoiseFragments": 0,
+            "mergedContinuations": 0,
+        }
+
         current_section = "Front Matter"
         skip_mode_category: str | None = None
+        stop_entire_doc = False
         para_counter = 0
 
         # Track previous page graphics for cross-page figure plates (plate on page N, caption on page N+1)
@@ -395,6 +564,8 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
         prev_page_text_len: int = 0
 
         for page_idx in range(page_count):
+            if stop_entire_doc:
+                break
             page = doc[page_idx]
             page_num = page_idx + 1
             pw, ph = page.rect.width, page.rect.height
@@ -420,12 +591,13 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                             if sz > max_font:
                                 max_font = sz
                         flags = int(s.get("flags", 0))
-                        if flags & 16:  # bold flag in PyMuPDF
+                        if flags & 16:
                             is_bold = True
                     lines_text.append(line_str)
                 cleaned = _normalize_text("\n".join(lines_text))
                 if not cleaned:
                     continue
+                stats["rawBlocks"] += 1
                 page_blocks.append(
                     {
                         "bbox": tuple(blk["bbox"]),
@@ -435,16 +607,84 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
 
+            # Stop immediately if Nature Portfolio Reporting Summary appendix starts
+            page_joined_preview = " ".join(b["text"] for b in page_blocks[:6])
+            if re.search(r"nature\s+portfolio\s*\|\s*reporting\s+summary", page_joined_preview, re.I):
+                skipped_sections.append({"category": "reporting_summary", "heading": "Reporting Summary", "page": page_num})
+                stop_entire_doc = True
+                break
+
             median_font = sorted(font_sizes)[len(font_sizes) // 2] if font_sizes else 10.0
             ordered_blocks = _sort_blocks_reading_order(page_blocks, pw, ph)
-            page_graphics = _collect_graphic_rects(page, fitz) if extract_figures else []
+            page_graphics = _collect_graphic_rects(page, fitz)
+
+            # Build figure-interior text exclusion zones (padded graphic boxes, clamped strictly above captions)
+            caption_rects: list[Any] = []
+            for blk in ordered_blocks:
+                is_cap, _ = _is_figure_caption_block(blk["text"], blk["isBold"])
+                if is_cap:
+                    caption_rects.append(fitz.Rect(blk["bbox"]))
+
+            fig_exclusion_zones: list[Any] = []
+            for g in page_graphics:
+                padded = fitz.Rect(
+                    max(0, g.x0 - 28),
+                    max(0, g.y0 - 22),
+                    min(pw, g.x1 + 28),
+                    min(ph, g.y1 + 22),
+                )
+                # Ensure exclusion zone never swallows a figure caption below it
+                for cr in caption_rects:
+                    if padded.intersects(cr) and cr.y0 > g.y0:
+                        padded = fitz.Rect(padded.x0, padded.y0, padded.x1, min(padded.y1, cr.y0 - 2))
+                if padded.width > 20 and padded.height > 20:
+                    fig_exclusion_zones.append(padded)
+
+            # Also if a page has a figure caption in the middle/bottom and graphics above it,
+            # merge the graphic band above that caption so axis labels between subplots are excluded too
+            for cr in caption_rects:
+                above_graphics = [g for g in page_graphics if g.y1 <= cr.y0 + 30]
+                if above_graphics:
+                    band = fitz.Rect(above_graphics[0])
+                    for g in above_graphics[1:]:
+                        band |= g
+                    band = fitz.Rect(
+                        max(0, band.x0 - 36),
+                        max(0, band.y0 - 24),
+                        min(pw, band.x1 + 36),
+                        min(ph, cr.y0 - 2),
+                    )
+                    if band.height > 40:
+                        fig_exclusion_zones.append(band)
+
             page_total_chars = sum(len(b["text"]) for b in ordered_blocks)
 
             for blk in ordered_blocks:
                 text = blk["text"]
                 bbox = blk["bbox"]
+                y0, y1 = bbox[1], bbox[3]
 
-                # Check if this block starts a skippable section (References / Ack / Funding / Competing Interests)
+                # 1. Strip running headers, footers, publisher metadata, and page-1 affiliation footnotes
+                if HEADER_FOOTER_LINE_RE.match(text):
+                    stats["removedHeaderFooter"] += 1
+                    continue
+                if (y1 <= ph * 0.08 or y0 >= ph * 0.915) and len(text) < 160:
+                    if re.search(r"(?:\||doi\.org|Vol\s+\d+|©|Nature|Science|Cell|\b\d{1,5}\b)", text, re.I):
+                        stats["removedHeaderFooter"] += 1
+                        continue
+                if FOOTNOTE_AFFILIATION_RE.match(text):
+                    stats["removedHeaderFooter"] += 1
+                    continue
+
+                # 2. Identify figure captions FIRST (never discard captions!)
+                is_caption, fig_label = _is_figure_caption_block(text, blk["isBold"])
+
+                # 3. Exclude text sitting inside figure graphic regions (axis ticks, panel letters, legends)
+                if not is_caption and _block_overlaps_figure(bbox, fig_exclusion_zones, fitz):
+                    stats["removedFigureText"] += 1
+                    continue
+
+                # 4. Check if this block starts a skippable back-matter section
                 skip_cat = _detect_skip_category(text)
                 if skip_cat:
                     should_skip = (skip_cat == "references" and skip_refs) or (
@@ -457,38 +697,23 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                     else:
                         skip_mode_category = None
 
-                # If currently skipping References, allow resuming if Supplementary/Extended Data appears later
+                # Resume after References if Extended Data / Supplementary Figures appear
                 if skip_mode_category is not None:
                     if re.match(r"^\s*(Extended\s+Data|Supplementary\s+(?:Information|Figures?|Methods?))", text, re.I) and len(text) < 100:
                         skip_mode_category = None
-                    elif FIGURE_CAPTION_RE.match(text) and re.search(r"(?:Extended\s+Data|Supplementary)", text, re.I):
-                        # Keep Extended Data / Supplementary figure captions even if placed after References!
+                    elif is_caption and fig_label and re.search(r"(?:Extended\s+Data|Supplementary)", fig_label, re.I):
                         skip_mode_category = None
                     else:
                         continue
 
-                # Determine if heading
-                is_heading = False
-                if len(text) <= 130 and not text.endswith("."):
-                    if blk["maxFont"] >= median_font * 1.15 or (blk["isBold"] and SECTION_HEADING_RE.match(text)):
-                        is_heading = True
-                        current_section = text
+                # 5. Validate heading vs body vs stray micro-fragment noise
+                is_heading = (not is_caption) and _is_valid_heading(text, blk["maxFont"], median_font, blk["isBold"])
+                if is_heading:
+                    current_section = text
 
-                # Determine if figure caption (explicitly NOT Table)
-                fig_match = FIGURE_CAPTION_RE.match(text)
-                is_caption = False
-                fig_label = None
-                if fig_match and not re.match(r"^\s*(?:Extended\s+Data\s+|Supplementary\s+)?Table\s+\d+", text, re.I):
-                    # Verify it looks like an actual caption (not an inline sentence starting with "Figure 1 shows...")
-                    candidate_label = re.sub(r"\s+", " ", fig_match.group(1)).strip()
-                    rest = fig_match.group(2).strip()
-                    if (
-                        blk["isBold"]
-                        or re.match(r"^\s*(?:Extended\s+Data\s+|Supplementary\s+)?(?:Figure|Fig\.?)\s+[S]?\d+\s*[\.:\|\-\u2013\u2014]", text, re.I)
-                        or (len(rest) > 20 and not re.match(r"^(?:shows|illustrates|demonstrates|depicts|presents|summarizes|compares)\b", rest, re.I))
-                    ):
-                        is_caption = True
-                        fig_label = candidate_label
+                if _is_orphan_figure_label_noise(text, is_heading, is_caption):
+                    stats["removedNoiseFragments"] += 1
+                    continue
 
                 para_counter += 1
                 pid = f"P{para_counter:04d}"
@@ -504,14 +729,13 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
 
-                # Extract verified figure image when encountering a figure caption
+                # 6. Extract verified figure image when encountering a figure caption
                 if extract_figures and is_caption and fig_label:
                     norm_label = re.sub(r"\s+", " ", fig_label.lower()).replace("fig.", "figure").replace("fig ", "figure ")
                     if norm_label not in seen_fig_labels:
                         seen_fig_labels.add(norm_label)
                         cap_rect = fitz.Rect(bbox)
 
-                        # Look for graphics on current page above or beside caption
                         candidate_rects = [
                             r
                             for r in page_graphics
@@ -525,25 +749,23 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                             clip_rect = fitz.Rect(candidate_rects[0])
                             for r in candidate_rects[1:]:
                                 clip_rect |= r
-                            # Pad slightly without intruding into caption
                             clip_rect = fitz.Rect(
-                                max(0, clip_rect.x0 - 8),
-                                max(0, clip_rect.y0 - 8),
-                                min(pw, clip_rect.x1 + 8),
-                                min(ph, min(clip_rect.y1 + 8, cap_rect.y0 - 2) if clip_rect.y1 <= cap_rect.y0 + 10 else clip_rect.y1 + 8),
+                                max(0, clip_rect.x0 - 12),
+                                max(0, clip_rect.y0 - 12),
+                                min(pw, clip_rect.x1 + 12),
+                                min(ph, min(clip_rect.y1 + 10, cap_rect.y0 - 2) if clip_rect.y1 <= cap_rect.y0 + 12 else clip_rect.y1 + 10),
                             )
                         elif prev_page_index == page_idx - 1 and prev_page_graphics and prev_page_text_len < 650:
-                            # Cross-page figure plate: full plate on previous page, caption at top of current page
                             target_page = doc[prev_page_index]
                             target_page_num = prev_page_index + 1
                             clip_rect = fitz.Rect(prev_page_graphics[0])
                             for r in prev_page_graphics[1:]:
                                 clip_rect |= r
                             clip_rect = fitz.Rect(
-                                max(0, clip_rect.x0 - 8),
-                                max(0, clip_rect.y0 - 8),
-                                min(target_page.rect.width, clip_rect.x1 + 8),
-                                min(target_page.rect.height, clip_rect.y1 + 8),
+                                max(0, clip_rect.x0 - 12),
+                                max(0, clip_rect.y0 - 12),
+                                min(target_page.rect.width, clip_rect.x1 + 12),
+                                min(target_page.rect.height, clip_rect.y1 + 12),
                             )
 
                         if clip_rect is not None and clip_rect.width >= 60 and clip_rect.height >= 50:
@@ -559,13 +781,16 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                                 fitz_mod=fitz,
                             )
                             if dims:
+                                is_extended = bool(re.search(r"(?:Extended\s+Data|Supplementary|Supplemental)", fig_label, re.I))
                                 figures.append(
                                     {
                                         "id": f"FIG_{len(figures) + 1:02d}",
                                         "label": fig_label,
+                                        "isMainFigure": not is_extended,
                                         "caption": text,
                                         "page": target_page_num,
                                         "captionPage": page_num,
+                                        "captionParagraphId": pid,
                                         "afterParagraphId": pid,
                                         "imagePath": str(img_path),
                                         "width": dims[0],
@@ -577,15 +802,29 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
             prev_page_index = page_idx
             prev_page_text_len = page_total_chars
 
-            # Periodic GC on large PDFs to keep peak RAM low
             if page_idx % 8 == 7:
                 gc.collect()
+
+        # Rejoin paragraphs broken across column/page boundaries & re-map figure captionParagraphId
+        old_id_to_fig = {f["captionParagraphId"]: f for f in figures if f.get("captionParagraphId")}
+        paragraphs, merge_count = _merge_broken_paragraphs(paragraphs)
+        stats["mergedContinuations"] = merge_count
+
+        # Update captionParagraphId/afterParagraphId after re-indexing
+        for p in paragraphs:
+            if p.get("isCaption") and p.get("figureLabel"):
+                for fig in figures:
+                    if fig.get("label") == p["figureLabel"] and fig.get("captionPage") == p["page"]:
+                        fig["captionParagraphId"] = p["id"]
+                        fig["afterParagraphId"] = p["id"]
+                        break
 
         title = (doc.metadata or {}).get("title") or ""
         if not title and paragraphs:
             title = paragraphs[0]["text"][:160]
 
         total_chars = sum(len(p["text"]) for p in paragraphs)
+        main_fig_count = sum(1 for f in figures if f.get("isMainFigure", True))
         return {
             "ok": True,
             "parser": "pymupdf",
@@ -596,6 +835,13 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
             "paragraphs": paragraphs,
             "figures": figures,
             "skippedSections": skipped_sections,
+            "extractionReport": {
+                **stats,
+                "cleanParagraphs": len(paragraphs),
+                "cleanChars": total_chars,
+                "mainFigures": main_fig_count,
+                "extendedFigures": len(figures) - main_fig_count,
+            },
         }
     finally:
         doc.close()

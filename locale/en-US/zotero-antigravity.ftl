@@ -1,7 +1,8 @@
-zotero-antigravity-section-header = Antigravity Assistant
-zotero-antigravity-section-sidenav = Antigravity Assistant (Translation / AI Q&A / Image Notes)
+zotero-antigravity-section-header = Antigravity
+zotero-antigravity-section-sidenav = Antigravity Translation / AI Q&A / Image Notes
 zotero-antigravity-menu-submenu = Antigravity Assistant
 zotero-antigravity-menu-translate = Antigravity: Translate Selected Paper(s)
+zotero-antigravity-menu-preview-translate = Antigravity: Extract & Inspect Before Translating
 zotero-antigravity-menu-open-translation = Open Translation Attachment
 zotero-antigravity-menu-ask-ai = Ask AI in Sidebar
 zotero-antigravity-menu-image-note = Add Image Note

@@ -252,7 +252,7 @@
       pluginID
     );
 
-    // 3. Reader Top Toolbar: One-click Translate button
+    // 3. Reader Top Toolbar: One-click "边栏译文" (pure-text side-by-side) + "一键翻译" with hover & busy indicator
     registerListener(
       "renderToolbar",
       (event) => {
@@ -261,24 +261,94 @@
           const { parentItem, attItem } = resolveParentFromReader(reader);
           if (!parentItem || isTranslatedAttachment(attItem)) return;
 
+          if (!doc.getElementById("ag-reader-tb-style")) {
+            const st = doc.createElement("style");
+            st.id = "ag-reader-tb-style";
+            st.textContent = `
+              .ag-reader-btn {
+                display: inline-flex;
+                align-items: center;
+                gap: 4px;
+                height: 26px;
+                padding: 0 9px;
+                margin: 0 2px;
+                border-radius: 5px;
+                border: 1px solid rgba(37, 99, 235, 0.35);
+                background: rgba(37, 99, 235, 0.06);
+                color: #2563eb;
+                font-size: 12px;
+                font-weight: 600;
+                cursor: pointer;
+                transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+              }
+              .ag-reader-btn:hover {
+                background: #2563eb;
+                border-color: #2563eb;
+                color: #ffffff;
+              }
+              .ag-reader-btn:active {
+                transform: scale(0.96);
+              }
+              .ag-reader-btn[data-busy="true"] {
+                background: #2563eb;
+                color: #ffffff;
+                opacity: 0.85;
+                cursor: wait;
+              }
+            `;
+            (doc.head || doc.documentElement).appendChild(st);
+          }
+
+          // Button A: Open Pure-Text Side-by-Side Translation right beside the open PDF
+          const sideBtn = doc.createElement("button");
+          sideBtn.type = "button";
+          sideBtn.className = "toolbar-button ag-reader-btn";
+          sideBtn.title = "在右侧边栏打开纯文字对照译文（不显示图片，节省空间与内存）";
+          sideBtn.textContent = "边栏译文";
+          sideBtn.addEventListener("click", async () => {
+            try {
+              if (typeof reader.setContextPaneOpen === "function") {
+                await reader.setContextPaneOpen(true);
+              }
+              const currentPage =
+                reader.state && typeof reader.state.pageIndex === "number" ? reader.state.pageIndex + 1 : null;
+              if (NS.SidebarUI && NS.SidebarUI.openAndFocusSidebar) {
+                NS.SidebarUI.openAndFocusSidebar(parentItem, "translation", { scrollToPage: currentPage });
+              } else if (NS.SidebarUI && NS.SidebarUI.openTabForItem) {
+                NS.SidebarUI.openTabForItem(parentItem, "translation", { scrollToPage: currentPage });
+              }
+            } catch (e) {
+              if (typeof Zotero !== "undefined" && Zotero.logError) Zotero.logError(e);
+            }
+          });
+          append(sideBtn);
+
+          // Button B: One-click Translate Full Paper
           const btn = doc.createElement("button");
-          btn.className = "toolbar-button";
-          btn.title = "Antigravity：一键全文翻译并放入原文献附件";
-          btn.textContent = "译";
-          btn.style.cssText =
-            "font-weight:700;font-size:13px;padding:2px 8px;border-radius:5px;color:#2563eb;cursor:pointer;";
+          btn.type = "button";
+          btn.className = "toolbar-button ag-reader-btn";
+          btn.title = "Antigravity：清洗正文并一键全文翻译，自动存入原文献附件";
+          btn.textContent = "一键翻译";
           btn.addEventListener("click", async () => {
+            if (btn.getAttribute("data-busy") === "true") return;
+            btn.setAttribute("data-busy", "true");
             btn.disabled = true;
             const origText = btn.textContent;
-            btn.textContent = "译中…";
+            btn.textContent = "翻译中…";
             try {
               await NS.Translator.translatePaperItem(parentItem);
-              if (NS.SidebarUI && NS.SidebarUI.refreshActiveSidebar) {
+              if (typeof reader.setContextPaneOpen === "function") {
+                await reader.setContextPaneOpen(true);
+              }
+              if (NS.SidebarUI && NS.SidebarUI.openAndFocusSidebar) {
+                NS.SidebarUI.openAndFocusSidebar(parentItem, "translation");
+              } else if (NS.SidebarUI && NS.SidebarUI.refreshActiveSidebar) {
                 NS.SidebarUI.refreshActiveSidebar(parentItem.key);
               }
             } catch (e) {
               Zotero.alert(null, "Antigravity 翻译失败", e && e.message ? e.message : String(e));
             } finally {
+              btn.removeAttribute("data-busy");
               btn.disabled = false;
               btn.textContent = origText;
             }
