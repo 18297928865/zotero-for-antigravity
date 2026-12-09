@@ -116,8 +116,16 @@ test("bootstrap.js main/library/item menu has no illegal top-level separator", (
 
 test("Fluent .ftl sidenav key uses .tooltiptext without bare text so icon button never overflows", () => {
   for (const loc of ["zh-CN", "en-US"]) {
-    const ftl = fs.readFileSync(path.join(ROOT, "locale", loc, "zotero-antigravity.ftl"), "utf8");
+    const ftl = fs.readFileSync(path.join(ROOT, "locale", loc, "zotero-antigravity-v2.ftl"), "utf8");
     assert.match(ftl, /^zotero-antigravity-section-sidenav\s*=\s*\r?\n\s+\.tooltiptext\s*=/m);
+    assert.match(ftl, /^zotero-antigravity-section-header\s*=\s*\r?\n\s+\.label\s*=/m);
     assert.match(ftl, /^zotero-antigravity-menu-translate\s*=\s*\r?\n\s+\.label\s*=/m);
   }
+});
+
+test("sidebar-ui.js creates XHTML elements via createElementNS and targets Zotero 10 data-pane selector", () => {
+  const src = fs.readFileSync(path.join(ROOT, "chrome/content/modules/sidebar-ui.js"), "utf8");
+  assert.ok(src.includes('const XHTML_NS = "http://www.w3.org/1999/xhtml"'));
+  assert.ok(src.includes("doc.createElementNS(XHTML_NS, tag)"));
+  assert.ok(src.includes('item-pane-sidenav .btn[data-pane="${PANE_ID}"]'));
 });

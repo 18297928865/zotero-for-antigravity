@@ -16,7 +16,7 @@ var ZoteroAntigravityPrefs = (function () {
   function populateProviderSelect(selectEl, providers, selectedId) {
     selectEl.replaceChildren();
     for (const p of providers) {
-      const opt = document.createElement("option");
+      const opt = document.createElementNS("http://www.w3.org/1999/xhtml", "option");
       opt.value = p.id;
       opt.textContent = p.name + (p.enabled || p.type === "antigravity" ? "" : " (未启用)");
       if (p.id === selectedId) opt.selected = true;
@@ -28,7 +28,7 @@ var ZoteroAntigravityPrefs = (function () {
     selectEl.replaceChildren();
     const models = (provider && provider.models) || [];
     if (models.length === 0) {
-      const opt = document.createElement("option");
+      const opt = document.createElementNS("http://www.w3.org/1999/xhtml", "option");
       opt.value = selectedModel || "";
       opt.textContent = selectedModel || "（请先点击检查/刷新模型列表）";
       selectEl.appendChild(opt);
@@ -36,7 +36,7 @@ var ZoteroAntigravityPrefs = (function () {
     }
     let found = false;
     for (const m of models) {
-      const opt = document.createElement("option");
+      const opt = document.createElementNS("http://www.w3.org/1999/xhtml", "option");
       opt.value = m.id;
       opt.textContent = (m.isNew ? "[NEW] " : "") + (m.name && m.name !== m.id ? `${m.id} — ${m.name}` : m.id);
       if (m.id === selectedModel) {
@@ -46,7 +46,7 @@ var ZoteroAntigravityPrefs = (function () {
       selectEl.appendChild(opt);
     }
     if (!found && selectedModel) {
-      const opt = document.createElement("option");
+      const opt = document.createElementNS("http://www.w3.org/1999/xhtml", "option");
       opt.value = selectedModel;
       opt.textContent = selectedModel;
       opt.selected = true;
@@ -100,7 +100,7 @@ var ZoteroAntigravityPrefs = (function () {
     const prevPresetId = presetSel.value || s.activePresetId;
     presetSel.replaceChildren();
     for (const p of s.presets) {
-      const opt = document.createElement("option");
+      const opt = document.createElementNS("http://www.w3.org/1999/xhtml", "option");
       opt.value = p.id;
       opt.textContent = p.name + (p.id === s.activePresetId ? "（默认）" : "");
       if (p.id === prevPresetId) opt.selected = true;

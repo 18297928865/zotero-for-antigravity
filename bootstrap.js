@@ -386,6 +386,14 @@ function injectLibraryToolbarButton(window) {
           0%, 100% { opacity: 1; }
           50% { opacity: 0.45; }
         }
+        /* Prevent any stale text from ever overflowing the far-right sidenav icon button */
+        item-pane-sidenav .btn[data-pane="zotero-antigravity-sidebar"] {
+          font-size: 0 !important;
+          line-height: 0 !important;
+          color: transparent !important;
+          overflow: hidden !important;
+          text-indent: -9999px !important;
+        }
       `;
       (doc.head || doc.documentElement).appendChild(style);
     }
@@ -448,6 +456,7 @@ function attachTabMemoryEviction(window) {
 function injectFTLIntoWindow(window) {
   try {
     if (window && window.MozXULElement && window.MozXULElement.insertFTLIfNeeded) {
+      window.MozXULElement.insertFTLIfNeeded("zotero-antigravity-v2.ftl");
       window.MozXULElement.insertFTLIfNeeded("zotero-antigravity.ftl");
     }
   } catch (_e) {

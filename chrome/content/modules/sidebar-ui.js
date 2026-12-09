@@ -20,15 +20,17 @@
   const NS = (root.ZoteroAntigravity = root.ZoteroAntigravity || {});
 
   const PANE_ID = "zotero-antigravity-sidebar";
+  const XHTML_NS = "http://www.w3.org/1999/xhtml";
   let _registeredPaneId = null;
+
+  // Track all live mounted section instances (Library pane + each open PDF Reader context pane!)
+  const mountedPanes = new Map(); // bodyEl -> { body, doc, tabType, item }
 
   // Lightweight ephemeral UI state for ONLY the currently visible paper (cleared on switch!)
   const uiState = {
     currentParentItem: null,
     currentPaperKey: null,
     activeTab: "translation", // "translation" | "qa" | "image-note"
-    bodyEl: null,
-    doc: null,
     pendingQuote: "",
     pendingPage: null,
     pendingImages: [], // array of disk file paths
@@ -42,7 +44,7 @@
   };
 
   function el(doc, tag, attrs = {}, text = "") {
-    const node = doc.createElement(tag);
+    const node = doc.createElementNS ? doc.createElementNS(XHTML_NS, tag) : doc.createElement(tag);
     for (const [k, v] of Object.entries(attrs || {})) {
       if (k === "className") node.className = v;
       else if (k === "style") node.style.cssText = v;
@@ -56,13 +58,27 @@
     return node;
   }
 
-  function injectStyles(doc) {
-    if (!doc || doc.getElementById("ag-sidebar-style")) return;
-    const link = doc.createElement("link");
-    link.id = "ag-sidebar-style";
-    link.rel = "stylesheet";
-    link.href = (NS.chromeURI || (NS.rootURI || "") + "chrome/content/") + "sidebar.css";
-    (doc.head || doc.documentElement).appendChild(link);
+  function injectStyles(doc, body) {
+    if (!doc) return;
+    const href = (NS.chromeURI || (NS.rootURI || "") + "chrome/content/") + "sidebar.css";
+    if (!doc.getElementById("ag-sidebar-style")) {
+      const link = doc.createElementNS ? doc.createElementNS(XHTML_NS, "link") : doc.createElement("link");
+      link.id = "ag-sidebar-style";
+      link.setAttribute("rel", "stylesheet");
+      link.setAttribute("href", href);
+      (doc.head || doc.documentElement).appendChild(link);
+    }
+    // Also inject inside shadow root if Zotero mounts `body` inside a shadow root
+    if (body && body.getRootNode) {
+      const rootNode = body.getRootNode();
+      if (rootNode && rootNode !== doc && rootNode.querySelector && !rootNode.querySelector("#ag-sidebar-style-shadow")) {
+        const slink = doc.createElementNS ? doc.createElementNS(XHTML_NS, "link") : doc.createElement("link");
+        slink.id = "ag-sidebar-style-shadow";
+        slink.setAttribute("rel", "stylesheet");
+        slink.setAttribute("href", href);
+        rootNode.appendChild(slink);
+      }
+    }
   }
 
   function resolveRegularParent(item) {
@@ -76,76 +92,108 @@
     return item;
   }
 
-  async function renderCurrentView() {
-    const body = uiState.bodyEl;
-    const doc = uiState.doc;
-    const parentItem = uiState.currentParentItem;
-    if (!body || !doc) return;
-
-    injectStyles(doc);
-    // Explicitly drop old DOM nodes so Gecko GC frees memory immediately
-    body.replaceChildren();
-
-    if (!parentItem) {
-      body.appendChild(el(doc, "div", { className: "ag-empty" }, "请选中或打开一篇文献以启用 Antigravity 助手。"));
-      return;
+  function pruneDisconnectedPanes() {
+    for (const [bodyEl] of mountedPanes.entries()) {
+      if (!bodyEl || !bodyEl.isConnected) {
+        mountedPanes.delete(bodyEl);
+      }
     }
+  }
 
-    const container = el(doc, "div", { className: "ag-root" });
+  async function renderIntoPane(paneInfo) {
+    const { body, doc } = paneInfo;
+    if (!body || !doc || !body.isConnected) return;
 
-    // Top paper badge
-    const title = (parentItem.getField && parentItem.getField("title")) || "当前文献";
-    const settings = NS.Config.loadSettings();
-    const activeProv = NS.Config.getProvider(settings, settings.activeChatProviderId);
+    const parentItem = resolveRegularParent(paneInfo.item) || uiState.currentParentItem;
 
-    const header = el(doc, "div", { className: "ag-top-bar" });
-    header.appendChild(el(doc, "div", { className: "ag-paper-title", title }, title));
-    header.appendChild(
-      el(
-        doc,
-        "div",
-        { className: "ag-model-pill" },
-        `AI：${activeProv.name} / ${settings.activeChatModel || activeProv.selectedModel || "default"}`
-      )
-    );
-    container.appendChild(header);
+    try {
+      injectStyles(doc, body);
+      // Preserve our root container cleanly without touching any Zotero-injected <linkset>
+      let container = body.querySelector ? body.querySelector(".ag-root") : null;
+      if (!container) {
+        container = el(doc, "div", { className: "ag-root" });
+        body.appendChild(container);
+      }
+      container.replaceChildren();
 
-    // 3-Tab Switcher
-    const tabBar = el(doc, "div", { className: "ag-tabs" });
-    const tabs = [
-      { id: "translation", label: "对照译文" },
-      { id: "qa", label: "AI 文献问答" },
-      { id: "image-note", label: "图片笔记" },
-    ];
-    for (const t of tabs) {
-      const btn = el(
-        doc,
-        "button",
-        {
-          type: "button",
-          className: "ag-tab-btn" + (uiState.activeTab === t.id ? " active" : ""),
-          onClick: () => {
-            uiState.activeTab = t.id;
-            renderCurrentView();
-          },
-        },
-        t.label
+      if (!parentItem) {
+        container.appendChild(el(doc, "div", { className: "ag-empty" }, "请选中或打开一篇文献以启用 Antigravity 助手。"));
+        return;
+      }
+
+      // Top paper badge
+      const title = (parentItem.getField && parentItem.getField("title")) || "当前文献";
+      const settings = NS.Config.loadSettings();
+      const activeProv = NS.Config.getProvider(settings, settings.activeChatProviderId);
+
+      const header = el(doc, "div", { className: "ag-top-bar" });
+      header.appendChild(el(doc, "div", { className: "ag-paper-title", title }, title));
+      header.appendChild(
+        el(
+          doc,
+          "div",
+          { className: "ag-model-pill" },
+          `AI：${activeProv.name} / ${settings.activeChatModel || activeProv.selectedModel || "default"}`
+        )
       );
-      tabBar.appendChild(btn);
+      container.appendChild(header);
+
+      // 3-Tab Switcher
+      const tabBar = el(doc, "div", { className: "ag-tabs" });
+      const tabs = [
+        { id: "translation", label: "对照译文" },
+        { id: "qa", label: "AI 文献问答" },
+        { id: "image-note", label: "图片笔记" },
+      ];
+      for (const t of tabs) {
+        const btn = el(
+          doc,
+          "button",
+          {
+            type: "button",
+            className: "ag-tab-btn" + (uiState.activeTab === t.id ? " active" : ""),
+            onClick: () => {
+              uiState.activeTab = t.id;
+              renderCurrentView();
+            },
+          },
+          t.label
+        );
+        tabBar.appendChild(btn);
+      }
+      container.appendChild(tabBar);
+
+      // Active tab body
+      const panel = el(doc, "div", { className: "ag-panel" });
+      container.appendChild(panel);
+
+      if (uiState.activeTab === "translation") {
+        await renderTranslationTab(doc, panel, parentItem);
+      } else if (uiState.activeTab === "qa") {
+        await renderQATab(doc, panel, parentItem);
+      } else {
+        await renderImageNoteTab(doc, panel, parentItem);
+      }
+    } catch (err) {
+      if (typeof Zotero !== "undefined" && Zotero.logError) Zotero.logError(err);
+      try {
+        const errBox = el(
+          doc,
+          "div",
+          { className: "ag-status", style: "color:#b91c1c;border-color:#ef4444;background:rgba(239,68,68,0.1);" },
+          "Antigravity 边栏渲染异常：" + (err && err.message ? err.message : String(err))
+        );
+        body.appendChild(errBox);
+      } catch (_e2) {
+        // ignore
+      }
     }
-    container.appendChild(tabBar);
+  }
 
-    // Active tab body
-    const panel = el(doc, "div", { className: "ag-panel" });
-    container.appendChild(panel);
-    body.appendChild(container);
-
-    if (uiState.activeTab === "translation") {
-      await renderTranslationTab(doc, panel, parentItem);
-    } else if (uiState.activeTab === "qa") {
-      await renderQATab(doc, panel, parentItem);
-    } else {
-      await renderImageNoteTab(doc, panel, parentItem);
+  async function renderCurrentView() {
+    pruneDisconnectedPanes();
+    for (const paneInfo of mountedPanes.values()) {
+      await renderIntoPane(paneInfo);
     }
   }
 
@@ -1099,9 +1147,10 @@
   // ===========================================================================
 
   function attachSelectionToQA({ parentItem, selectedText, imagePath, page }) {
-    if (parentItem) {
-      uiState.currentParentItem = resolveRegularParent(parentItem);
-      uiState.currentPaperKey = uiState.currentParentItem ? uiState.currentParentItem.key : null;
+    const parent = resolveRegularParent(parentItem);
+    if (parent) {
+      uiState.currentParentItem = parent;
+      uiState.currentPaperKey = parent.key;
     }
     if (selectedText) {
       uiState.pendingQuote = selectedText;
@@ -1110,8 +1159,7 @@
     if (imagePath && !uiState.pendingImages.includes(imagePath)) {
       uiState.pendingImages.push(imagePath);
     }
-    uiState.activeTab = "qa";
-    renderCurrentView();
+    openAndFocusSidebar(parent || uiState.currentParentItem, "qa");
   }
 
   function highlightLookupResult(paperKey, hit) {
@@ -1129,8 +1177,15 @@
 
   function openTabForItem(item, tabId, opts = {}) {
     const parent = resolveRegularParent(item);
-    uiState.currentParentItem = parent;
-    uiState.currentPaperKey = parent ? parent.key : null;
+    if (parent) {
+      uiState.currentParentItem = parent;
+      uiState.currentPaperKey = parent.key;
+      for (const paneInfo of mountedPanes.values()) {
+        if (!paneInfo.item || resolveRegularParent(paneInfo.item)?.key === parent.key) {
+          paneInfo.item = parent;
+        }
+      }
+    }
     uiState.activeTab = tabId || "translation";
     if (opts.scrollToPage !== undefined) {
       uiState.scrollToPage = opts.scrollToPage;
@@ -1147,27 +1202,44 @@
     renderCurrentView();
   }
 
-  function openAndFocusSidebar(item, tabId, opts = {}) {
-    openTabForItem(item, tabId, opts);
+  function clickVisibleSidenavButton() {
     try {
       const win = Zotero.getMainWindow();
       const doc = win && win.document;
-      if (!doc) return;
-      // Focus & scroll to our Antigravity section inside Zotero's right Item Pane / Context Pane
-      const sidenavBtns = doc.querySelectorAll(
-        `item-pane-sidenav button[data-pane-id="${PANE_ID}"], item-pane-sidenav [data-section-id="${PANE_ID}"], [data-pane-id="${PANE_ID}"]`
+      if (!doc) return false;
+      // Zotero 10 sidenav renders custom buttons as `<html:div class="btn" data-pane="zotero-antigravity-sidebar">`
+      const candidates = Array.from(
+        doc.querySelectorAll(`item-pane-sidenav .btn[data-pane="${PANE_ID}"], [data-pane="${PANE_ID}"]`)
       );
-      for (const b of sidenavBtns) {
-        if (typeof b.click === "function") {
-          b.click();
-          break;
+      // Prefer the currently visible button (active Reader context pane or Library item pane)
+      const visible = candidates.filter((node) => {
+        try {
+          const rect = node.getBoundingClientRect();
+          return rect && rect.width > 0 && rect.height > 0;
+        } catch (_e) {
+          return false;
         }
-      }
-      if (uiState.bodyEl && typeof uiState.bodyEl.scrollIntoView === "function") {
-        uiState.bodyEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+      const target = visible[visible.length - 1] || candidates[0];
+      if (target && typeof target.click === "function") {
+        target.click();
+        return true;
       }
     } catch (_e) {
       // non-fatal
+    }
+    return false;
+  }
+
+  function openAndFocusSidebar(item, tabId, opts = {}) {
+    openTabForItem(item, tabId, opts);
+    clickVisibleSidenavButton();
+    // If Zotero's Reader Context Pane just expanded asynchronously, click & render again after mount
+    if (typeof setTimeout === "function") {
+      setTimeout(() => {
+        clickVisibleSidenavButton();
+        renderCurrentView();
+      }, 150);
     }
   }
 
@@ -1177,10 +1249,12 @@
     }
     unregisterSection();
 
-    const iconUri = (NS.chromeURI || (NS.rootURI || "") + "chrome/content/") + "icons/antigravity.svg";
+    const chromeBase = NS.chromeURI || (NS.rootURI || "") + "chrome/content/";
+    const iconUri = chromeBase + "icons/antigravity.svg";
     _registeredPaneId = Zotero.ItemPaneManager.registerSection({
       paneID: PANE_ID,
       pluginID,
+      bodyXHTML: `<linkset><html:link rel="stylesheet" href="${chromeBase}sidebar.css"></html:link><html:link rel="localization" href="zotero-antigravity-v2.ftl"></html:link></linkset>`,
       header: {
         l10nID: "zotero-antigravity-section-header",
         icon: iconUri,
@@ -1195,22 +1269,39 @@
         setEnabled(show);
         return true;
       },
-      onRender: ({ body, item }) => {
+      onRender: ({ body, item, tabType }) => {
         const parent = resolveRegularParent(item);
         const newKey = parent ? parent.key : null;
-        if (uiState.currentPaperKey && uiState.currentPaperKey !== newKey) {
-          // Switching papers: drop temporary selection state immediately
+        if (uiState.currentPaperKey && newKey && uiState.currentPaperKey !== newKey) {
           uiState.pendingQuote = "";
           uiState.pendingPage = null;
           uiState.pendingImages = [];
           uiState.pendingNoteImagePath = "";
           uiState.lastLookupHit = null;
+          uiState.pendingExtraction = null;
         }
-        uiState.currentParentItem = parent;
-        uiState.currentPaperKey = newKey;
-        uiState.bodyEl = body;
-        uiState.doc = body.ownerDocument;
-        renderCurrentView();
+        if (parent) {
+          uiState.currentParentItem = parent;
+          uiState.currentPaperKey = newKey;
+        }
+        const paneInfo = {
+          body,
+          doc: body.ownerDocument,
+          tabType: tabType || "library",
+          item: parent,
+        };
+        mountedPanes.set(body, paneInfo);
+        renderIntoPane(paneInfo);
+      },
+      onDestroy: ({ body }) => {
+        if (body) {
+          mountedPanes.delete(body);
+          try {
+            body.replaceChildren();
+          } catch (_e) {
+            // ignore
+          }
+        }
       },
     });
   }
@@ -1224,11 +1315,14 @@
       }
     }
     _registeredPaneId = null;
-    if (uiState.bodyEl) {
-      uiState.bodyEl.replaceChildren();
+    for (const [bodyEl] of mountedPanes.entries()) {
+      try {
+        if (bodyEl && bodyEl.replaceChildren) bodyEl.replaceChildren();
+      } catch (_e) {
+        // ignore
+      }
     }
-    uiState.bodyEl = null;
-    uiState.doc = null;
+    mountedPanes.clear();
     uiState.currentParentItem = null;
     uiState.currentPaperKey = null;
   }

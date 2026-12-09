@@ -86,19 +86,27 @@
           const btnRow = doc.createElement("div");
           btnRow.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;align-items:center;";
 
-          // Button 1: Ask Antigravity AI
+          // Button 1: Ask Antigravity AI (opens right sidebar & focuses Q&A tab!)
           const askBtn = doc.createElement("button");
           askBtn.type = "button";
           askBtn.textContent = "问 Antigravity";
           askBtn.style.cssText =
             "padding:3px 9px;border-radius:6px;border:1px solid #3b82f6;background:#eff6ff;color:#1d4ed8;font-size:12px;cursor:pointer;font-weight:600;";
-          askBtn.addEventListener("click", () => {
-            if (NS.SidebarUI && NS.SidebarUI.attachSelectionToQA) {
-              NS.SidebarUI.attachSelectionToQA({
-                parentItem,
-                selectedText,
-                page: pageIndex,
-              });
+          askBtn.addEventListener("click", async () => {
+            try {
+              if (typeof reader.setContextPaneOpen === "function") {
+                await reader.setContextPaneOpen(true);
+              }
+              if (NS.SidebarUI && NS.SidebarUI.attachSelectionToQA) {
+                NS.SidebarUI.attachSelectionToQA({
+                  parentItem,
+                  selectedText,
+                  page: pageIndex,
+                  reader,
+                });
+              }
+            } catch (e) {
+              if (typeof Zotero !== "undefined" && Zotero.logError) Zotero.logError(e);
             }
           });
           btnRow.appendChild(askBtn);
@@ -208,12 +216,16 @@
               const imagePath = isImage ? await resolveAnnotationImagePath(annotItem) : null;
               const selectedText = annotItem.annotationText || annotItem.annotationComment || "";
               const page = annotItem.annotationPageLabel ? Number(annotItem.annotationPageLabel) || null : null;
+              if (typeof reader.setContextPaneOpen === "function") {
+                await reader.setContextPaneOpen(true);
+              }
               if (NS.SidebarUI && NS.SidebarUI.attachSelectionToQA) {
                 NS.SidebarUI.attachSelectionToQA({
                   parentItem,
                   selectedText,
                   imagePath,
                   page,
+                  reader,
                 });
               }
             },
