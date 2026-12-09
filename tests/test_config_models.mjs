@@ -113,3 +113,11 @@ test("bootstrap.js main/library/item menu has no illegal top-level separator", (
   const block = src.slice(idx, src.indexOf("menuType: \"submenu\"", idx));
   assert.ok(!block.includes('menuType: "separator"'), "Top-level separator breaks Zotero GROUPED_TARGETS validation");
 });
+
+test("Fluent .ftl sidenav key uses .tooltiptext without bare text so icon button never overflows", () => {
+  for (const loc of ["zh-CN", "en-US"]) {
+    const ftl = fs.readFileSync(path.join(ROOT, "locale", loc, "zotero-antigravity.ftl"), "utf8");
+    assert.match(ftl, /^zotero-antigravity-section-sidenav\s*=\s*\r?\n\s+\.tooltiptext\s*=/m);
+    assert.match(ftl, /^zotero-antigravity-menu-translate\s*=\s*\r?\n\s+\.label\s*=/m);
+  }
+});
