@@ -115,7 +115,8 @@ function loadPluginModules(rootURI) {
   ];
 
   for (const relPath of moduleFiles) {
-    Services.scriptloader.loadSubScript(rootURI + relPath, scope);
+    // Explicit "UTF-8" 3rd arg is mandatory in Gecko loadSubScript so Chinese string literals never mojibake on Windows!
+    Services.scriptloader.loadSubScript(rootURI + relPath, scope, "UTF-8");
   }
 }
 

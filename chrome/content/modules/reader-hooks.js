@@ -315,43 +315,54 @@
             st.id = "ag-reader-tb-style";
             st.textContent = `
               .ag-reader-btn {
-                display: inline-flex;
-                align-items: center;
-                gap: 4px;
-                height: 26px;
-                padding: 0 9px;
-                margin: 0 2px;
-                border-radius: 5px;
-                border: 1px solid rgba(37, 99, 235, 0.35);
-                background: rgba(37, 99, 235, 0.06);
-                color: #2563eb;
-                font-size: 12px;
-                font-weight: 600;
-                cursor: pointer;
-                transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+                display: inline-flex !important;
+                align-items: center !important;
+                justify-content: center !important;
+                gap: 4px !important;
+                width: auto !important;
+                min-width: max-content !important;
+                max-width: none !important;
+                height: 26px !important;
+                padding: 0 10px !important;
+                margin: 0 3px !important;
+                flex: 0 0 auto !important;
+                white-space: nowrap !important;
+                overflow: visible !important;
+                box-sizing: border-box !important;
+                -moz-window-dragging: no-drag !important;
+                border-radius: 5px !important;
+                border: 1px solid rgba(37, 99, 235, 0.42) !important;
+                background: rgba(37, 99, 235, 0.08) !important;
+                color: #2563eb !important;
+                font-size: 12px !important;
+                line-height: 1 !important;
+                font-weight: 600 !important;
+                cursor: pointer !important;
+                transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.1s ease !important;
               }
               .ag-reader-btn:hover {
-                background: #2563eb;
-                border-color: #2563eb;
-                color: #ffffff;
+                background: #2563eb !important;
+                border-color: #2563eb !important;
+                color: #ffffff !important;
               }
               .ag-reader-btn:active {
-                transform: scale(0.96);
+                transform: scale(0.96) !important;
               }
               .ag-reader-btn[data-busy="true"] {
-                background: #2563eb;
-                color: #ffffff;
-                opacity: 0.85;
-                cursor: wait;
+                background: #2563eb !important;
+                color: #ffffff !important;
+                opacity: 0.85 !important;
+                cursor: wait !important;
               }
             `;
             (doc.head || doc.documentElement).appendChild(st);
           }
 
           // Button A: Open Pure-Text Side-by-Side Translation right beside the open PDF
+          // Deliberately NOT adding Zotero's `.toolbar-button` class (which hardcodes `width: 28px` and clips text!)
           const sideBtn = doc.createElement("button");
           sideBtn.type = "button";
-          sideBtn.className = "toolbar-button ag-reader-btn";
+          sideBtn.className = "ag-reader-btn";
           sideBtn.title = "在右侧边栏打开纯文字对照译文（不显示图片，节省空间与内存）";
           sideBtn.textContent = "边栏译文";
           sideBtn.addEventListener("click", async () => {
@@ -384,10 +395,10 @@
           });
           append(sideBtn);
 
-          // Button B: One-click Translate Full Paper
+          // Button B: One-click Translate Full Paper (no fixed-28px `.toolbar-button` class!)
           const btn = doc.createElement("button");
           btn.type = "button";
-          btn.className = "toolbar-button ag-reader-btn";
+          btn.className = "ag-reader-btn";
           btn.title = "Antigravity：清洗正文并一键全文翻译，自动存入原文献附件";
           btn.textContent = "一键翻译";
           btn.addEventListener("click", async () => {

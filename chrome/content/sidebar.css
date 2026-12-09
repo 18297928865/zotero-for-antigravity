@@ -270,8 +270,106 @@
   font-size: 13.5px;
 }
 
+/* Distinct color coding for Figure Captions (Teal/Emerald), Figure Refs (Blue), and Literature References (Amber) */
+.ag-color-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.06);
+}
+
+.ag-leg-body {
+  opacity: 0.85;
+  padding: 0 4px;
+}
+
+.ag-leg-caption {
+  color: #0f766e;
+  background: rgba(13, 148, 136, 0.12);
+  padding: 0 5px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+.ag-inline-figref {
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.11);
+  padding: 0 4px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+.ag-inline-citeref {
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.11);
+  padding: 0 3px;
+  border-radius: 3px;
+  font-size: 0.93em;
+}
+
 .ag-trans-item.is-caption {
-  border-left: 3px solid #2563eb;
+  border-left: 3px solid #0d9488;
+  background: rgba(13, 148, 136, 0.07);
+}
+
+.ag-trans-item.is-caption .ag-trans-zh {
+  color: #0f766e;
+}
+
+.ag-caption-badge {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #0f766e;
+  background: rgba(13, 148, 136, 0.14);
+  padding: 1px 6px;
+  border-radius: 4px;
+  margin-bottom: 4px;
+}
+
+.ag-trans-item.is-reference {
+  border-left: 3px solid #d97706;
+  background: rgba(217, 119, 6, 0.06);
+}
+
+.ag-trans-item.is-reference .ag-trans-zh {
+  color: #92400e;
+  font-size: 11.5px;
+}
+
+.ag-ref-badge {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.14);
+  padding: 1px 6px;
+  border-radius: 4px;
+  margin-bottom: 4px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .ag-inline-figref {
+    color: #93c5fd;
+    background: rgba(59, 130, 246, 0.22);
+  }
+  .ag-inline-citeref {
+    color: #fcd34d;
+    background: rgba(245, 158, 11, 0.2);
+  }
+  .ag-leg-caption,
+  .ag-caption-badge,
+  .ag-trans-item.is-caption .ag-trans-zh {
+    color: #5eead4;
+  }
+  .ag-ref-badge,
+  .ag-trans-item.is-reference .ag-trans-zh {
+    color: #fde68a;
+  }
 }
 
 .ag-trans-meta {

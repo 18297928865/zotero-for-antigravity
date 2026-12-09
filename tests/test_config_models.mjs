@@ -129,3 +129,24 @@ test("sidebar-ui.js creates XHTML elements via createElementNS and targets Zoter
   assert.ok(src.includes("doc.createElementNS(XHTML_NS, tag)"));
   assert.ok(src.includes('item-pane-sidenav .btn[data-pane="${PANE_ID}"]'));
 });
+
+test("bootstrap.js loads subscripts with explicit UTF-8 charset and reader buttons avoid 28px toolbar-button clamp", () => {
+  const boot = fs.readFileSync(path.join(ROOT, "bootstrap.js"), "utf8");
+  assert.ok(boot.includes('loadSubScript(rootURI + relPath, scope, "UTF-8")'));
+  const readerHooks = fs.readFileSync(path.join(ROOT, "chrome/content/modules/reader-hooks.js"), "utf8");
+  assert.ok(!readerHooks.includes("toolbar-button ag-reader-btn"));
+});
+
+test("sidebar-ui tokenizeSidebarProse separates Figure refs, Literature citations, sup/sub, and strips PUA glyphs", () => {
+  const agSidebar = loadModules(["chrome/content/modules/sidebar-ui.js"]);
+  const tokens = agSidebar.SidebarUI.tokenizeSidebarProse(
+    "受体 5-HT<sub>2A</sub> 见 Fig. 1a 与 Extended Data Fig. 2，详见前人研究 [12–15] 及 (Takahashi et al., 2017)，见 Table 1。\uf8f8"
+  );
+  assert.ok(tokens.some((t) => t.type === "sub" && t.value === "2A"));
+  assert.ok(tokens.some((t) => t.type === "figref" && t.value === "Fig. 1a"));
+  assert.ok(tokens.some((t) => t.type === "figref" && t.value === "Extended Data Fig. 2"));
+  assert.ok(tokens.some((t) => t.type === "citeref" && t.value === "[12–15]"));
+  assert.ok(tokens.some((t) => t.type === "citeref" && t.value === "(Takahashi et al., 2017)"));
+  assert.ok(!tokens.some((t) => t.type === "figref" && t.value.includes("Table")));
+  assert.ok(!tokens.some((t) => t.value.includes("\uf8f8")));
+});

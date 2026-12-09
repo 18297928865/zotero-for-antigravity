@@ -43,6 +43,68 @@
     asking: false,
   };
 
+  /**
+   * Tokenize translated paragraph text into structured spans so Figure references,
+   * Literature citations, and <sup>/<sub> render with distinct visual colors & formatting (XSS-safe).
+   */
+  function tokenizeSidebarProse(rawText) {
+    // Strip any stale PUA PDF math glyph garbage (e.g. from older caches)
+    const clean = String(rawText || "").replace(/[\ue000-\uf8ff\ufffd]/g, "");
+    const tokens = [];
+    // Combined regex:
+    // 1) <sup>...</sup> or <sub>...</sub>
+    // 2) Figure references (Extended Data Fig. N, Supplementary Fig. N, Fig. N, Figure N, 图 N, 附图 N) — never matches Table
+    // 3) Literature citations: [1], [1, 2], [12–15], [1,3-5], (Author et al., 2020), (Author & Coauthor, 2019; ...), （Author et al., 2020）
+    const combinedRe =
+      /(<(sup|sub)>([^<]{1,24})<\/\2>)|(\b(?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?(?:Figures?|Figs?\.?)\s*[S]?\d+[A-Za-z]?(?:\s*[-–—,]\s*[A-Za-z0-9]+)*|(?:延伸数据图|补充图|附图|图)\s*[S]?\d+[A-Za-z]?)|(\[\s*\d+(?:\s*[-–—,;\s]+\d+)*\s*\]|[（(][^（）()]{2,90}?(?:et\s+al\.?|等人|\b(?:19|20)\d{2}[a-z]?)[^（）()]{0,60}?[）)])/gi;
+
+    let lastIdx = 0;
+    let m;
+    while ((m = combinedRe.exec(clean)) !== null) {
+      if (m.index > lastIdx) {
+        tokens.push({ type: "text", value: clean.slice(lastIdx, m.index) });
+      }
+      if (m[1]) {
+        tokens.push({ type: m[2].toLowerCase(), value: m[3] });
+      } else if (m[4]) {
+        tokens.push({ type: "figref", value: m[4] });
+      } else if (m[5]) {
+        tokens.push({ type: "citeref", value: m[5] });
+      }
+      lastIdx = combinedRe.lastIndex;
+    }
+    if (lastIdx < clean.length) {
+      tokens.push({ type: "text", value: clean.slice(lastIdx) });
+    }
+    return tokens;
+  }
+
+  function isReferenceParagraph(p) {
+    if (!p) return false;
+    const sec = String(p.section || "");
+    if (/^(?:references?|bibliography|literature\s+cited|works\s+cited|参考文献)$/i.test(sec.trim())) {
+      return true;
+    }
+    const en = String(p.en || "").trim();
+    if (/^\d{1,3}\.\s+[A-Z][a-z]+,\s+[A-Z]\./.test(en)) return true;
+    return false;
+  }
+
+  function appendFormattedProse(doc, targetEl, rawText) {
+    const tokens = tokenizeSidebarProse(rawText);
+    for (const tok of tokens) {
+      if (tok.type === "text") {
+        targetEl.appendChild(doc.createTextNode(tok.value));
+      } else if (tok.type === "sup" || tok.type === "sub") {
+        targetEl.appendChild(el(doc, tok.type, {}, tok.value));
+      } else if (tok.type === "figref") {
+        targetEl.appendChild(el(doc, "span", { className: "ag-inline-figref", title: "图片引用" }, tok.value));
+      } else if (tok.type === "citeref") {
+        targetEl.appendChild(el(doc, "span", { className: "ag-inline-citeref", title: "参考文献引用" }, tok.value));
+      }
+    }
+  }
+
   function el(doc, tag, attrs = {}, text = "") {
     const node = doc.createElementNS ? doc.createElementNS(XHTML_NS, tag) : doc.createElement(tag);
     for (const [k, v] of Object.entries(attrs || {})) {
@@ -478,6 +540,14 @@
     filterRow.appendChild(pageSel);
     panel.appendChild(filterRow);
 
+    // Compact color legend so Figure refs, Captions, and Literature citations are immediately distinguishable
+    const legend = el(doc, "div", { className: "ag-color-legend" });
+    legend.appendChild(el(doc, "span", { className: "ag-leg-body" }, "正文"));
+    legend.appendChild(el(doc, "span", { className: "ag-inline-figref" }, "图片引用"));
+    legend.appendChild(el(doc, "span", { className: "ag-leg-caption" }, "图注"));
+    legend.appendChild(el(doc, "span", { className: "ag-inline-citeref" }, "参考文献"));
+    panel.appendChild(legend);
+
     const listEl = el(doc, "div", { className: "ag-trans-list" });
     panel.appendChild(listEl);
 
@@ -492,16 +562,25 @@
         if (q && !(p.zh || "").toLowerCase().includes(q) && !(p.en || "").toLowerCase().includes(q)) {
           continue;
         }
+        const isRef = isReferenceParagraph(p);
         const card = el(doc, "div", {
           className:
             "ag-trans-item" +
             (p.isHeading ? " is-heading" : "") +
-            (p.isCaption ? " is-caption" : ""),
+            (p.isCaption ? " is-caption" : "") +
+            (isRef ? " is-reference" : ""),
           "data-pid": p.id,
         });
 
-        // Clean pure-text display (NO images in sidebar when reading alongside original PDF!)
-        const zhDiv = el(doc, "div", { className: "ag-trans-zh" }, p.zh || "");
+        if (p.isCaption) {
+          card.appendChild(el(doc, "div", { className: "ag-caption-badge" }, `图注${p.figureLabel ? " · " + p.figureLabel : ""}`));
+        } else if (isRef) {
+          card.appendChild(el(doc, "div", { className: "ag-ref-badge" }, "参考文献"));
+        }
+
+        // Clean pure-text display with color-coded Figure refs & Literature citations (NO images in sidebar!)
+        const zhDiv = el(doc, "div", { className: "ag-trans-zh" });
+        appendFormattedProse(doc, zhDiv, p.zh || "");
         card.appendChild(zhDiv);
 
         const metaRow = el(doc, "div", { className: "ag-trans-meta" });
@@ -1355,5 +1434,7 @@
     refreshActiveSidebar,
     openTabForItem,
     openAndFocusSidebar,
+    tokenizeSidebarProse,
+    isReferenceParagraph,
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

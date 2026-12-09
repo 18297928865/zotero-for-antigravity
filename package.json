@@ -1,6 +1,6 @@
 {
   "name": "zotero-for-antigravity",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Zotero 7-10 internal plugin powered by local Antigravity and multi-provider AI APIs",
   "type": "module",
   "scripts": {
