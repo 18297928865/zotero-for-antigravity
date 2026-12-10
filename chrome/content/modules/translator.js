@@ -120,7 +120,7 @@
       "3. 保留所有 Figure / Fig. / Extended Data Fig. / Supplementary Fig. / Table 引用编号（如 Fig. 1a、Extended Data Fig. 2）。",
       "4. 专业符号、受体亚型、统计量请使用纯净 Unicode 或 HTML <sup>/<sub>（如 5-HT<sub>2A</sub>、±、μM、Å、K<sub>i</sub>、EC<sub>50</sub>），严禁输出原始 LaTeX `$...$` 代码或乱码符号。",
       "5. 仔细推敲英文嵌套比较结构、否定对照结构（rather than A in X, we observed B）与指代关系，确保中文句法清晰无歧义。",
-      "6. 如果个别段落中残存了无意义的孤立图表坐标数字或页眉杂音，请保持简洁准确，不要凭空编造句子。",
+      "6. 如果个别段落中残存了无意义的页眉、页脚、PMC/Europe PMC/bioRxiv 手稿水印或孤立坐标数字，请直接跳过不要翻译，也绝对不要输出“（页眉）”之类的标注。",
     ].join("\n");
 
     const userParts = [

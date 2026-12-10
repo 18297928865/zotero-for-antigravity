@@ -156,6 +156,45 @@ class TestAntigravityBridge(unittest.TestCase):
             self.assertTrue(fig["isMainFigure"])
             self.assertTrue(Path(fig["imagePath"]).is_file())
 
+    def test_cross_page_europe_pmc_and_unknown_journal_headers_are_removed(self):
+        import pymupdf as fitz
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_path = Path(tmpdir) / "europe_pmc_sample.pdf"
+            doc = fitz.open()
+            for idx in range(3):
+                page = doc.new_page(width=595, height=842)
+                # Unknown custom journal running header repeated on all 3 pages
+                page.insert_text((60, 42), f"Journal of Custom Biology — Vol. 42, Page {idx + 1}", fontsize=9)
+                # Europe PMC rotated left-margin watermark repeated across pages
+                page.insert_text((24, 520), "Europe PMC Funders Author Manuscripts", fontsize=12, rotate=90)
+                # Main unique prose on each page
+                page.insert_textbox(
+                    fitz.Rect(70, 120, 520, 260),
+                    f"Section {idx + 1} unique scientific prose describing mitochondrial stress signaling on page {idx + 1}.",
+                    fontsize=10.5,
+                )
+                # Europe PMC bottom manuscript availability footer
+                page.insert_text((70, 790), "Nature. Author manuscript; available in PMC 2021 February 09.", fontsize=8.5)
+            doc.save(str(pdf_path))
+            doc.close()
+
+            res = run_bridge(
+                {
+                    "action": "parse-pdf",
+                    "pdfPath": str(pdf_path),
+                    "outputDir": str(Path(tmpdir) / "out"),
+                    "extractFigures": False,
+                }
+            )
+            self.assertTrue(res["ok"], res)
+            joined = "\n".join(p["text"] for p in res["paragraphs"])
+            self.assertNotIn("Europe PMC", joined)
+            self.assertNotIn("available in PMC", joined)
+            self.assertNotIn("Journal of Custom Biology", joined)
+            self.assertIn("mitochondrial stress signaling on page 1", joined)
+            self.assertIn("mitochondrial stress signaling on page 3", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

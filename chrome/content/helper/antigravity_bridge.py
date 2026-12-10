@@ -117,10 +117,21 @@ SKIP_SECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("additional_info", re.compile(r"^\s*(?:additional\s+information|peer\s+review\s+information|reprints\s+and\s+permissions|publisher['’]?s\s+note|reporting\s+summary|nature\s+portfolio\s*\|\s*reporting\s+summary)\s*$", re.I)),
 ]
 
-# Running journal headers/footers, publisher metadata lines, and affiliation footnotes
+# Running journal headers/footers, repository/PMC/preprint watermarks, publisher metadata lines
 HEADER_FOOTER_LINE_RE = re.compile(
     r"^(?:"
     r"(?:\d+\s*\|\s*)?(?:Nature|Science|Cell|Neuron|Nature\s+\w+|Cell\s+\w+|PNAS|eLife|PLOS\s+\w+)\s*\|.*"
+    r"|(?:Europe\s+PMC\s+Funders\s+Author\s+Manuscripts(?:\s+|$))+"
+    r"|(?:NIH-PA\s+Author\s+Manuscript(?:\s+|$))+"
+    r"|(?:HHS\s+Public\s+Access(?:\s+|$))+"
+    r"|(?:PMC\s+Author\s+Manuscript(?:\s+|$))+"
+    r"|.*Author\s+manuscript;\s*available\s+in\s+PMC.*"
+    r"|[A-Z][A-Za-z\-]+(?:\s+et\s+al\.?)?\s+Page\s+\d+\s*$"
+    r"|Page\s+\d+(?:\s+of\s+\d+)?\s*$"
+    r"|(?:bioRxiv|medRxiv)\s+preprint.*"
+    r"|.*not\s+certified\s+by\s+peer\s+review.*"
+    r"|.*copyright\s+holder\s+for\s+this\s+preprint.*"
+    r"|Downloaded\s+from\s+https?://.*"
     r"|https?://doi\.org/\S+.*"
     r"|doi:\s*10\.\d+/\S+.*"
     r"|(?:Received|Accepted|Published(?:\s+online)?|Revised)\s*:\s*\d+.*"
@@ -133,6 +144,74 @@ HEADER_FOOTER_LINE_RE = re.compile(
     r")$",
     re.I,
 )
+
+
+def _normalize_repeat_signature(text: str) -> str:
+    """Normalize digits & whitespace to detect cross-page running headers/footers/watermarks."""
+    s = re.sub(r"\d+", "#", (text or "").strip().lower())
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
+def _is_edge_or_margin_block(bbox: tuple[float, float, float, float], pw: float, ph: float) -> bool:
+    x0, y0, x1, y1 = bbox
+    return (
+        y1 <= ph * 0.115
+        or y0 >= ph * 0.875
+        or x1 <= pw * 0.11
+        or x0 >= pw * 0.89
+    )
+
+
+def _is_vertical_margin_watermark(bbox: tuple[float, float, float, float], pw: float, ph: float) -> bool:
+    x0, y0, x1, y1 = bbox
+    w = max(x1 - x0, 1.0)
+    h = max(y1 - y0, 1.0)
+    in_side_margin = (x1 <= pw * 0.12) or (x0 >= pw * 0.88)
+    return in_side_margin and w < 52.0 and h > w * 2.2
+
+
+def _detect_repeated_running_chrome(doc: Any, fitz_mod: Any) -> tuple[set[str], set[str]]:
+    """Pass 1: publisher-agnostic cross-page scan for repeated headers, footers, and margin watermarks.
+
+    Returns (exact_repeated_anywhere, margin_digit_normalized_repeated).
+    """
+    page_count = len(doc)
+    if page_count < 2:
+        return (set(), set())
+
+    exact_page_hits: dict[str, set[int]] = {}
+    margin_norm_page_hits: dict[str, set[int]] = {}
+
+    for page_idx in range(page_count):
+        page = doc[page_idx]
+        pw, ph = page.rect.width, page.rect.height
+        raw_dict = page.get_text("dict", flags=fitz_mod.TEXT_DEHYPHENATE | fitz_mod.TEXT_PRESERVE_WHITESPACE)
+        for blk in raw_dict.get("blocks", []):
+            if blk.get("type") != 0:
+                continue
+            lines_text = ["".join(s.get("text", "") for s in line.get("spans", [])) for line in blk.get("lines", [])]
+            cleaned = _normalize_text("\n".join(lines_text))
+            if not cleaned or len(cleaned) > 200:
+                continue
+            is_cap, _ = _is_figure_caption_block(cleaned, False)
+            if is_cap:
+                continue
+
+            exact_key = re.sub(r"\s+", " ", cleaned.strip().lower())
+            if exact_key and len(exact_key) <= 160:
+                exact_page_hits.setdefault(exact_key, set()).add(page_idx)
+
+            if _is_edge_or_margin_block(tuple(blk["bbox"]), pw, ph):
+                sig = _normalize_repeat_signature(cleaned)
+                if sig:
+                    margin_norm_page_hits.setdefault(sig, set()).add(page_idx)
+
+    # Verbatim identical short text repeated across >= 3 pages anywhere (e.g., Europe PMC watermark)
+    exact_repeated = {k for k, pages in exact_page_hits.items() if len(pages) >= 3}
+    # Digit-normalized text repeated across >= 2 pages inside top/bottom/left/right margins (e.g., running header + page num)
+    margin_repeated = {k for k, pages in margin_norm_page_hits.items() if len(pages) >= 2}
+    return (exact_repeated, margin_repeated)
 
 FOOTNOTE_AFFILIATION_RE = re.compile(
     r"^(?:"
@@ -540,6 +619,9 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
     doc = fitz.open(pdf_path)
     try:
         page_count = len(doc)
+        # Pass 1: detect repeated cross-page running headers/footers/margin watermarks automatically
+        exact_repeated_chrome, margin_repeated_chrome = _detect_repeated_running_chrome(doc, fitz)
+
         paragraphs: list[dict[str, Any]] = []
         figures: list[dict[str, Any]] = []
         skipped_sections: list[dict[str, Any]] = []
@@ -664,12 +746,19 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                 bbox = blk["bbox"]
                 y0, y1 = bbox[1], bbox[3]
 
-                # 1. Strip running headers, footers, publisher metadata, and page-1 affiliation footnotes
-                if HEADER_FOOTER_LINE_RE.match(text):
+                # 1. Strip running headers, footers, cross-page watermarks, rotated margin banners, and footnotes
+                exact_key = re.sub(r"\s+", " ", text.strip().lower())
+                sig = _normalize_repeat_signature(text)
+                if (
+                    HEADER_FOOTER_LINE_RE.match(text)
+                    or exact_key in exact_repeated_chrome
+                    or (_is_edge_or_margin_block(bbox, pw, ph) and sig in margin_repeated_chrome)
+                    or _is_vertical_margin_watermark(bbox, pw, ph)
+                ):
                     stats["removedHeaderFooter"] += 1
                     continue
-                if (y1 <= ph * 0.08 or y0 >= ph * 0.915) and len(text) < 160:
-                    if re.search(r"(?:\||doi\.org|Vol\s+\d+|©|Nature|Science|Cell|\b\d{1,5}\b)", text, re.I):
+                if (y1 <= ph * 0.095 or y0 >= ph * 0.90) and len(text) < 180:
+                    if re.search(r"(?:\||doi\.org|Vol\s+\d+|©|Nature|Science|Cell|PMC|Manuscript|Page\s+\d+|\b\d{1,5}\b)", text, re.I):
                         stats["removedHeaderFooter"] += 1
                         continue
                 if FOOTNOTE_AFFILIATION_RE.match(text):
