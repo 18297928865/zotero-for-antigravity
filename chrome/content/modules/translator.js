@@ -16,9 +16,41 @@
   const NS = (root.ZoteroAntigravity = root.ZoteroAntigravity || {});
 
   const TRANSLATION_TAG = "_antigravity_translation";
+  const SOURCE_PDF_TAG_PREFIX = "_ag_src_";
   const TRANSLATION_TITLE_PREFIX = "[Antigravity 译文] ";
 
-  function resolveParentAndPdf(item) {
+  function listPdfAttachments(item) {
+    if (!item) return [];
+    let parentItem = item;
+    if (item.isAttachment && item.isAttachment()) {
+      if (item.parentItemID) {
+        parentItem = Zotero.Items.get(item.parentItemID) || item;
+      } else if (item.attachmentContentType === "application/pdf") {
+        return [item];
+      }
+    } else if (item.isNote && item.isNote() && item.parentItemID) {
+      parentItem = Zotero.Items.get(item.parentItemID) || item;
+    }
+
+    if (!parentItem || !parentItem.getAttachments) return [];
+    const pdfs = [];
+    for (const id of parentItem.getAttachments()) {
+      const att = Zotero.Items.get(id);
+      if (att && !att.deleted && att.attachmentContentType === "application/pdf") {
+        pdfs.push(att);
+      }
+    }
+    return pdfs;
+  }
+
+  function getAttachmentDisplayName(att) {
+    if (!att) return "Untitled.pdf";
+    const title = (att.getField && att.getField("title")) || "";
+    const filename = (typeof att.attachmentFilename === "string" && att.attachmentFilename) || "";
+    return (title || filename || att.key || "PDF").trim();
+  }
+
+  function resolveParentAndPdf(item, preferredPdfKey = null) {
     if (!item) return { parentItem: null, pdfAttachment: null };
     let parentItem = item;
     let pdfAttachment = null;
@@ -30,34 +62,63 @@
       if (item.parentItemID) {
         parentItem = Zotero.Items.get(item.parentItemID) || item;
       }
+    } else if (item.isNote && item.isNote() && item.parentItemID) {
+      parentItem = Zotero.Items.get(item.parentItemID) || item;
     }
 
-    if (!pdfAttachment && parentItem && parentItem.getAttachments) {
-      const attIds = parentItem.getAttachments();
-      for (const id of attIds) {
+    if (preferredPdfKey && parentItem && parentItem.getAttachments) {
+      for (const id of parentItem.getAttachments()) {
         const att = Zotero.Items.get(id);
-        if (att && att.attachmentContentType === "application/pdf") {
+        if (att && !att.deleted && att.key === preferredPdfKey && att.attachmentContentType === "application/pdf") {
           pdfAttachment = att;
           break;
         }
       }
     }
 
+    if (!pdfAttachment && parentItem && parentItem.getAttachments) {
+      const pdfs = listPdfAttachments(parentItem);
+      if (pdfs.length > 0) pdfAttachment = pdfs[0];
+    }
+
     return { parentItem, pdfAttachment };
   }
 
-  function findExistingTranslationAttachment(parentItem) {
+  function getSourcePdfKeyFromTranslation(attItem) {
+    if (!attItem || !attItem.getTags) return null;
+    try {
+      const tags = attItem.getTags() || [];
+      for (const t of tags) {
+        const name = typeof t === "string" ? t : t && t.tag;
+        if (name && name.startsWith(SOURCE_PDF_TAG_PREFIX)) {
+          return name.slice(SOURCE_PDF_TAG_PREFIX.length) || null;
+        }
+      }
+    } catch (_e) {
+      // ignore
+    }
+    return null;
+  }
+
+  function findExistingTranslationAttachment(parentItem, pdfKey = null) {
     if (!parentItem || !parentItem.getAttachments) return null;
+    let fallbackLegacy = null;
     for (const id of parentItem.getAttachments()) {
       const att = Zotero.Items.get(id);
-      if (!att) continue;
+      if (!att || att.deleted) continue;
       const title = att.getField ? att.getField("title") || "" : "";
       const hasTag = att.hasTag && att.hasTag(TRANSLATION_TAG);
-      if (hasTag || title.startsWith(TRANSLATION_TITLE_PREFIX)) {
+      if (!hasTag && !title.startsWith(TRANSLATION_TITLE_PREFIX)) continue;
+
+      const srcKey = getSourcePdfKeyFromTranslation(att);
+      if (pdfKey) {
+        if (srcKey === pdfKey) return att;
+        if (!srcKey && !fallbackLegacy) fallbackLegacy = att;
+      } else {
         return att;
       }
     }
-    return null;
+    return pdfKey ? fallbackLegacy : null;
   }
 
   /**
@@ -240,24 +301,28 @@
     return res.text || "";
   }
 
-  async function attachTranslatedHtmlToZotero(parentItem, htmlContent, baseFilename) {
+  async function attachTranslatedHtmlToZotero(parentItem, htmlContent, baseFilename, pdfKey = null) {
     const safeName = String(baseFilename || "translated_paper")
+      .replace(/\.pdf$/i, "")
       .replace(/[\\/:*?"<>|]+/g, "_")
       .slice(0, 80);
     const tmpDir = PathUtils.join(NS.MemoryManager.getBaseCacheDir(), "tmp");
     await NS.MemoryManager.ensureDir(tmpDir);
-    const htmlPath = PathUtils.join(tmpDir, `${safeName}_zh.html`);
+    const htmlPath = PathUtils.join(tmpDir, `${safeName}_${pdfKey || "doc"}_zh.html`);
     await IOUtils.writeUTF8(htmlPath, htmlContent);
 
     try {
-      // Remove previous Antigravity translation attachment on re-translate to avoid clutter
-      const existing = findExistingTranslationAttachment(parentItem);
+      // Only replace a previous translation of THIS SPECIFIC PDF attachment (keep Main & Extended Data separate!)
+      const existing = findExistingTranslationAttachment(parentItem, pdfKey);
       if (existing) {
-        try {
-          existing.deleted = true;
-          await existing.saveTx();
-        } catch (_e) {
-          // non-fatal
+        const existingSrcKey = getSourcePdfKeyFromTranslation(existing);
+        if (!pdfKey || !existingSrcKey || existingSrcKey === pdfKey) {
+          try {
+            existing.deleted = true;
+            await existing.saveTx();
+          } catch (_e) {
+            // non-fatal
+          }
         }
       }
 
@@ -269,7 +334,10 @@
       });
 
       if (att) {
-        if (att.addTag) att.addTag(TRANSLATION_TAG);
+        if (att.addTag) {
+          att.addTag(TRANSLATION_TAG);
+          if (pdfKey) att.addTag(SOURCE_PDF_TAG_PREFIX + pdfKey);
+        }
         await att.saveTx();
       }
       return att;
@@ -287,9 +355,9 @@
    * (or automatic audit) can inspect and verify there is zero figure-label/header/footnote pollution.
    */
   async function extractPaperForReview(item, options = {}) {
-    const { parentItem, pdfAttachment } = resolveParentAndPdf(item);
+    const { parentItem, pdfAttachment } = resolveParentAndPdf(item, options.pdfAttachmentKey || null);
     if (!parentItem || !pdfAttachment) {
-      throw new Error("未找到可提取的 PDF 附件，请先选中包含 PDF 的文献条目。");
+      throw new Error("未找到可提取的 PDF 附件，请先选中包含 PDF 的文献条目或具体 PDF 附件。");
     }
     const pdfPath = await pdfAttachment.getFilePathAsync();
     if (!pdfPath || !(await IOUtils.exists(pdfPath))) {
@@ -298,7 +366,8 @@
 
     const settings = NS.Config.loadSettings();
     const preset = NS.Config.getPreset(settings, options.presetId || settings.activePresetId);
-    const cacheDir = await NS.MemoryManager.getPaperCacheDir(parentItem.key);
+    const cacheKey = NS.MemoryManager.makeCacheKey(parentItem.key, pdfAttachment.key);
+    const cacheDir = await NS.MemoryManager.getPaperCacheDir(cacheKey);
 
     const parsed = await NS.Bridge.invokeBridge({
       action: "parse-pdf",
@@ -317,18 +386,23 @@
       throw new Error("未能从 PDF 中提取有效正文文本（可能为纯扫描件图片型 PDF）。");
     }
 
-    const paperTitle =
-      (parentItem.getField && parentItem.getField("title")) ||
-      parsed.title ||
-      (pdfAttachment.getField && pdfAttachment.getField("title")) ||
-      "Untitled";
+    const allPdfs = listPdfAttachments(parentItem);
+    const pdfLabel = getAttachmentDisplayName(pdfAttachment);
+    const itemTitle = (parentItem.getField && parentItem.getField("title")) || parsed.title || pdfLabel || "Untitled";
+    // When an item has multiple PDFs (e.g. Main + Extended Data), include the specific PDF filename cleanly!
+    const paperTitle = allPdfs.length > 1 ? `${itemTitle} — ${pdfLabel.replace(/\.pdf$/i, "")}` : itemTitle;
+    const attachBaseName = allPdfs.length > 1 ? pdfLabel.replace(/\.pdf$/i, "") : itemTitle;
 
     return {
       parentItem,
       pdfAttachment,
       paperKey: parentItem.key,
+      pdfKey: pdfAttachment.key,
+      pdfLabel,
+      cacheKey,
       cacheDir,
       paperTitle,
+      attachBaseName,
       preset,
       parsed,
     };
@@ -367,7 +441,7 @@
         updateProgress("1/4 已载入核验通过的待翻译文段...");
       }
 
-      const { parentItem, pdfAttachment, paperKey, cacheDir, paperTitle, preset, parsed } = extracted;
+      const { parentItem, pdfAttachment, paperKey, pdfKey, pdfLabel, cacheDir, paperTitle, attachBaseName, preset, parsed } = extracted;
       const rep = parsed.extractionReport || {};
       const cleanedNotice =
         rep.removedFigureText || rep.removedHeaderFooter || rep.removedNoiseFragments
@@ -513,7 +587,8 @@
       const alignmentRecord = {
         version: 1,
         parentItemKey: paperKey,
-        pdfAttachmentKey: pdfAttachment.key,
+        pdfAttachmentKey: pdfKey || pdfAttachment.key,
+        pdfLabel: pdfLabel || getAttachmentDisplayName(pdfAttachment),
         title: paperTitle,
         presetId: preset.id,
         presetName: preset.name,
@@ -527,12 +602,13 @@
         postSummary,
       };
 
-      await NS.MemoryManager.saveAlignment(paperKey, alignmentRecord);
+      await NS.MemoryManager.saveAlignment(paperKey, alignmentRecord, pdfKey || pdfAttachment.key);
 
       const htmlContent = NS.HtmlRenderer.renderTranslatedHtml({
         title: paperTitle,
         meta: {
           parentItemKey: paperKey,
+          pdfAttachmentKey: pdfKey || pdfAttachment.key,
           model: usedModel,
           providerId: usedProvider,
           translatedAt: new Date(translatedAt).toLocaleString(),
@@ -547,8 +623,13 @@
 
       let attachment = null;
       if (settings.autoAttachTranslation !== false) {
-        updateProgress("4/4 正在将翻译文献放入原文献附件...");
-        attachment = await attachTranslatedHtmlToZotero(parentItem, htmlContent, paperTitle);
+        updateProgress(`4/4 正在将《${attachBaseName || paperTitle}》译文放入原文献附件...`);
+        attachment = await attachTranslatedHtmlToZotero(
+          parentItem,
+          htmlContent,
+          attachBaseName || paperTitle,
+          pdfKey || pdfAttachment.key
+        );
       }
 
       updateProgress("翻译完成！已保存到原文献附件并建立本地双向选词缓存。");
@@ -574,7 +655,11 @@
 
   NS.Translator = {
     TRANSLATION_TAG,
+    SOURCE_PDF_TAG_PREFIX,
     TRANSLATION_TITLE_PREFIX,
+    listPdfAttachments,
+    getAttachmentDisplayName,
+    getSourcePdfKeyFromTranslation,
     resolveParentAndPdf,
     findExistingTranslationAttachment,
     buildHolisticBatches,

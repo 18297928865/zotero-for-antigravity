@@ -158,14 +158,19 @@
           lookupBtn.type = "button";
           lookupBtn.className = "ag-pop-btn ag-pop-lookup";
           const inTranslatedDoc = isTranslatedAttachment(attItem);
+          const activePdfKey = inTranslatedDoc
+            ? NS.Translator.getSourcePdfKeyFromTranslation(attItem)
+            : attItem && attItem.attachmentContentType === "application/pdf"
+              ? attItem.key
+              : null;
           lookupBtn.textContent = inTranslatedDoc ? "查看英文原文" : "查看本地译文";
 
           const runLocalLookup = async (silentIfMissing) => {
-            const alignment = await NS.MemoryManager.loadAlignment(parentItem.key);
+            const alignment = await NS.MemoryManager.loadAlignment(parentItem.key, activePdfKey);
             if (!alignment) {
               if (!silentIfMissing) {
                 lookupBox.style.display = "block";
-                lookupBox.textContent = "该文献尚未生成本地译文缓存，请点击工具栏或边栏「一键翻译」。";
+                lookupBox.textContent = "该文件尚未生成本地译文缓存，请点击工具栏或边栏「一键翻译」。";
               }
               return;
             }
@@ -215,7 +220,7 @@
           append(wrapper);
 
           // Automatically show cached lookup immediately if alignment cache already exists (ZERO AI!)
-          NS.MemoryManager.hasAlignment(parentItem.key).then((exists) => {
+          NS.MemoryManager.hasAlignment(parentItem.key, activePdfKey).then((exists) => {
             if (exists) {
               runLocalLookup(true);
             }
@@ -379,10 +384,17 @@
                     ? reader._state.pageIndex
                     : null;
               const currentPage = pageIdx !== null ? pageIdx + 1 : null;
+              const openPdfKey = attItem && attItem.attachmentContentType === "application/pdf" ? attItem.key : null;
               if (NS.SidebarUI && NS.SidebarUI.openAndFocusSidebar) {
-                NS.SidebarUI.openAndFocusSidebar(parentItem, "translation", { scrollToPage: currentPage });
+                NS.SidebarUI.openAndFocusSidebar(parentItem, "translation", {
+                  scrollToPage: currentPage,
+                  pdfKey: openPdfKey,
+                });
               } else if (NS.SidebarUI && NS.SidebarUI.openTabForItem) {
-                NS.SidebarUI.openTabForItem(parentItem, "translation", { scrollToPage: currentPage });
+                NS.SidebarUI.openTabForItem(parentItem, "translation", {
+                  scrollToPage: currentPage,
+                  pdfKey: openPdfKey,
+                });
               }
               sideBtn.textContent = "已展开 ✓";
               setTimeout(() => {
@@ -408,12 +420,14 @@
             const origText = btn.textContent;
             btn.textContent = "翻译中…";
             try {
-              await NS.Translator.translatePaperItem(parentItem);
+              const targetItem = attItem && attItem.attachmentContentType === "application/pdf" ? attItem : parentItem;
+              const openPdfKey = attItem && attItem.attachmentContentType === "application/pdf" ? attItem.key : null;
+              await NS.Translator.translatePaperItem(targetItem, { pdfAttachmentKey: openPdfKey });
               if (typeof reader.setContextPaneOpen === "function") {
                 await reader.setContextPaneOpen(true);
               }
               if (NS.SidebarUI && NS.SidebarUI.openAndFocusSidebar) {
-                NS.SidebarUI.openAndFocusSidebar(parentItem, "translation");
+                NS.SidebarUI.openAndFocusSidebar(parentItem, "translation", { pdfKey: openPdfKey });
               } else if (NS.SidebarUI && NS.SidebarUI.refreshActiveSidebar) {
                 NS.SidebarUI.refreshActiveSidebar(parentItem.key);
               }

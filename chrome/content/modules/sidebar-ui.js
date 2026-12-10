@@ -30,6 +30,7 @@
   const uiState = {
     currentParentItem: null,
     currentPaperKey: null,
+    selectedPdfKey: null, // specific PDF attachment key under current parent item (e.g. Main vs Extended Data)
     activeTab: "translation", // "translation" | "qa" | "image-note"
     pendingQuote: "",
     pendingPage: null,
@@ -272,8 +273,44 @@
     const settings = NS.Config.loadSettings();
     const paperKey = parentItem.key;
 
-    // Action bar: preset selector + translate button + open attachment button
+    // Resolve all PDF attachments under this item so user can translate Main Paper & Extended Data separately!
+    const pdfList = NS.Translator.listPdfAttachments(parentItem);
+    let activePdfKey = uiState.selectedPdfKey;
+    if (!activePdfKey || !pdfList.some((a) => a.key === activePdfKey)) {
+      activePdfKey = pdfList.length > 0 ? pdfList[0].key : null;
+      uiState.selectedPdfKey = activePdfKey;
+    }
+
+    // Action bar: PDF file selector (when item has PDFs) + preset selector + translate buttons
     const controls = el(doc, "div", { className: "ag-controls" });
+
+    if (pdfList.length > 0) {
+      const pdfSel = el(doc, "select", {
+        className: "ag-select",
+        title: "选择该条目下要翻译或对照查看的具体 PDF 文件（如正文 / Extended Data）",
+      });
+      for (const att of pdfList) {
+        const translated = await NS.MemoryManager.hasAlignment(paperKey, att.key);
+        const name = NS.Translator.getAttachmentDisplayName(att);
+        const opt = el(
+          doc,
+          "option",
+          { value: att.key },
+          `${pdfList.length > 1 ? "文件：" : ""}${name}（${translated ? "✓ 已译" : "未译"}）`
+        );
+        if (att.key === activePdfKey) opt.selected = true;
+        pdfSel.appendChild(opt);
+      }
+      pdfSel.addEventListener("change", () => {
+        uiState.selectedPdfKey = pdfSel.value || null;
+        uiState.pendingExtraction = null;
+        uiState.lastLookupHit = null;
+        uiState.scrollToPage = null;
+        renderCurrentView();
+      });
+      controls.appendChild(pdfSel);
+    }
+
     const presetSel = el(doc, "select", { className: "ag-select" });
     for (const preset of settings.presets) {
       const opt = el(doc, "option", { value: preset.id }, preset.name);
@@ -294,10 +331,11 @@
           uiState.translating = true;
           translateBtn.disabled = true;
           statusBar.style.display = "block";
-          statusBar.textContent = "正在启动全文整体翻译...";
+          statusBar.textContent = "正在启动所选 PDF 的全文整体翻译...";
           try {
             await NS.Translator.translatePaperItem(parentItem, {
               presetId: presetSel.value,
+              pdfAttachmentKey: uiState.selectedPdfKey,
               onProgress: (msg) => {
                 statusBar.textContent = msg;
               },
@@ -311,7 +349,7 @@
           }
         },
       },
-      uiState.translating ? "翻译进行中..." : "一键翻译全文"
+      uiState.translating ? "翻译进行中..." : pdfList.length > 1 ? "翻译所选文件" : "一键翻译全文"
     );
     if (uiState.translating) translateBtn.disabled = true;
     btnRow.appendChild(translateBtn);
@@ -328,12 +366,13 @@
           uiState.extracting = true;
           previewBtn.disabled = true;
           statusBar.style.display = "block";
-          statusBar.textContent = "正在提取并自动清洗待翻译文段（不消耗 AI）...";
+          statusBar.textContent = "正在提取并自动清洗所选 PDF 的待翻译文段（不消耗 AI）...";
           try {
             const extracted = await NS.Translator.extractPaperForReview(parentItem, {
               presetId: presetSel.value,
+              pdfAttachmentKey: uiState.selectedPdfKey,
             });
-            uiState.pendingExtraction = { paperKey, extracted };
+            uiState.pendingExtraction = { paperKey, pdfKey: uiState.selectedPdfKey, extracted };
             await renderCurrentView();
           } catch (err) {
             statusBar.textContent = "提取失败：" + (err && err.message ? err.message : String(err));
@@ -347,7 +386,7 @@
     );
     btnRow.appendChild(previewBtn);
 
-    const existingAtt = NS.Translator.findExistingTranslationAttachment(parentItem);
+    const existingAtt = NS.Translator.findExistingTranslationAttachment(parentItem, uiState.selectedPdfKey);
     if (existingAtt) {
       btnRow.appendChild(
         el(
@@ -373,7 +412,11 @@
     panel.appendChild(controls);
 
     // If user requested Pre-Translation Extraction Inspection, render interactive review panel FIRST!
-    if (uiState.pendingExtraction && uiState.pendingExtraction.paperKey === paperKey) {
+    if (
+      uiState.pendingExtraction &&
+      uiState.pendingExtraction.paperKey === paperKey &&
+      (!uiState.pendingExtraction.pdfKey || uiState.pendingExtraction.pdfKey === uiState.selectedPdfKey)
+    ) {
       const ext = uiState.pendingExtraction.extracted;
       const rep = ext.parsed.extractionReport || {};
       const batches = NS.Translator.buildHolisticBatches(ext.parsed.paragraphs, Number(settings.maxChunkChars || 95000));
@@ -482,7 +525,7 @@
       return;
     }
 
-    const alignment = await NS.MemoryManager.loadAlignment(paperKey);
+    const alignment = await NS.MemoryManager.loadAlignment(paperKey, uiState.selectedPdfKey);
     if (!alignment) {
       panel.appendChild(
         el(
@@ -650,7 +693,7 @@
   async function renderQATab(doc, panel, parentItem) {
     const paperKey = parentItem.key;
     const history = await NS.MemoryManager.loadChatHistory(paperKey);
-    const alignment = await NS.MemoryManager.loadAlignment(paperKey);
+    const alignment = await NS.MemoryManager.loadAlignment(paperKey, uiState.selectedPdfKey);
     const childNotes = NS.NotesService.listChildNotes(parentItem);
 
     // Note target selector + Synthesize Selected Q&As button
@@ -1009,7 +1052,7 @@
     }
     // If not translated yet, try lightweight text extraction via Zotero fulltext cache or bridge
     try {
-      const { pdfAttachment } = NS.Translator.resolveParentAndPdf(parentItem);
+      const { pdfAttachment } = NS.Translator.resolveParentAndPdf(parentItem, uiState.selectedPdfKey);
       if (pdfAttachment) {
         const pdfPath = await pdfAttachment.getFilePathAsync();
         if (pdfPath && (await IOUtils.exists(pdfPath))) {
@@ -1041,7 +1084,7 @@
 
   async function renderImageNoteTab(doc, panel, parentItem) {
     const paperKey = parentItem.key;
-    const alignment = await NS.MemoryManager.loadAlignment(paperKey);
+    const alignment = await NS.MemoryManager.loadAlignment(paperKey, uiState.selectedPdfKey);
     const childNotes = NS.NotesService.listChildNotes(parentItem);
 
     const status = el(doc, "div", { className: "ag-status", style: "display:none;" });
@@ -1273,14 +1316,19 @@
         }
       }
     }
+    if (opts.pdfKey) {
+      uiState.selectedPdfKey = opts.pdfKey;
+    } else if (item && item.isAttachment && item.isAttachment() && item.attachmentContentType === "application/pdf") {
+      uiState.selectedPdfKey = item.key;
+    }
     uiState.activeTab = tabId || "translation";
     if (opts.scrollToPage !== undefined) {
       uiState.scrollToPage = opts.scrollToPage;
     }
     if (opts.autoPreviewExtract && parent) {
-      NS.Translator.extractPaperForReview(parent)
+      NS.Translator.extractPaperForReview(parent, { pdfAttachmentKey: uiState.selectedPdfKey })
         .then((extracted) => {
-          uiState.pendingExtraction = { paperKey: parent.key, extracted };
+          uiState.pendingExtraction = { paperKey: parent.key, pdfKey: uiState.selectedPdfKey, extracted };
           renderCurrentView();
         })
         .catch(() => renderCurrentView());
@@ -1378,6 +1426,15 @@
           uiState.pendingNoteImagePath = "";
           uiState.lastLookupHit = null;
           uiState.pendingExtraction = null;
+          uiState.selectedPdfKey = null;
+        }
+        if (item && item.isAttachment && item.isAttachment()) {
+          if (item.attachmentContentType === "application/pdf") {
+            uiState.selectedPdfKey = item.key;
+          } else {
+            const srcKey = NS.Translator.getSourcePdfKeyFromTranslation(item);
+            if (srcKey) uiState.selectedPdfKey = srcKey;
+          }
         }
         if (parent) {
           uiState.currentParentItem = parent;

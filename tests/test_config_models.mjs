@@ -150,3 +150,70 @@ test("sidebar-ui tokenizeSidebarProse separates Figure refs, Literature citation
   assert.ok(!tokens.some((t) => t.type === "figref" && t.value.includes("Table")));
   assert.ok(!tokens.some((t) => t.value.includes("\uf8f8")));
 });
+
+test("MemoryManager and Translator keep Main PDF and Extended Data PDF caches and attachments completely independent", () => {
+  assert.equal(AG.MemoryManager.makeCacheKey("ITEM01", "PDF_MAIN"), "ITEM01__PDF_MAIN");
+  assert.equal(AG.MemoryManager.makeCacheKey("ITEM01", "PDF_EXT"), "ITEM01__PDF_EXT");
+
+  // Simulate a parent Zotero item containing BOTH Main Paper.pdf and Extended Data.pdf + separate translation HTMLs
+  const mockItems = new Map();
+  const mainPdf = {
+    id: 101,
+    key: "PDF_MAIN",
+    parentItemID: 100,
+    attachmentContentType: "application/pdf",
+    isAttachment: () => true,
+    getField: () => "Main Paper.pdf",
+  };
+  const extPdf = {
+    id: 102,
+    key: "PDF_EXT",
+    parentItemID: 100,
+    attachmentContentType: "application/pdf",
+    isAttachment: () => true,
+    getField: () => "Extended Data.pdf",
+  };
+  const mainTrans = {
+    id: 201,
+    key: "TR_MAIN",
+    parentItemID: 100,
+    attachmentContentType: "text/html",
+    isAttachment: () => true,
+    getField: () => "[Antigravity 译文] Main Paper",
+    hasTag: (t) => t === "_antigravity_translation",
+    getTags: () => [{ tag: "_antigravity_translation" }, { tag: "_ag_src_PDF_MAIN" }],
+  };
+  const extTrans = {
+    id: 202,
+    key: "TR_EXT",
+    parentItemID: 100,
+    attachmentContentType: "text/html",
+    isAttachment: () => true,
+    getField: () => "[Antigravity 译文] Extended Data",
+    hasTag: (t) => t === "_antigravity_translation",
+    getTags: () => [{ tag: "_antigravity_translation" }, { tag: "_ag_src_PDF_EXT" }],
+  };
+  const parentItem = {
+    id: 100,
+    key: "ITEM01",
+    isAttachment: () => false,
+    getAttachments: () => [101, 102, 201, 202],
+  };
+  for (const it of [parentItem, mainPdf, extPdf, mainTrans, extTrans]) mockItems.set(it.id, it);
+
+  const ctx = vm.createContext({
+    globalThis: undefined,
+    Zotero: { Items: { get: (id) => mockItems.get(id) } },
+  });
+  ctx.globalThis = ctx;
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "chrome/content/modules/translator.js"), "utf8"), ctx);
+  const Tr = ctx.ZoteroAntigravity.Translator;
+
+  const pdfs = Tr.listPdfAttachments(parentItem);
+  assert.equal(pdfs.length, 2);
+  assert.equal(Tr.resolveParentAndPdf(extPdf).pdfAttachment.key, "PDF_EXT");
+  assert.equal(Tr.resolveParentAndPdf(parentItem, "PDF_EXT").pdfAttachment.key, "PDF_EXT");
+  assert.equal(Tr.findExistingTranslationAttachment(parentItem, "PDF_MAIN").key, "TR_MAIN");
+  assert.equal(Tr.findExistingTranslationAttachment(parentItem, "PDF_EXT").key, "TR_EXT");
+  assert.equal(Tr.getSourcePdfKeyFromTranslation(extTrans), "PDF_EXT");
+});

@@ -155,40 +155,79 @@ function setToolbarTranslatingState(isTranslating, labelText) {
 async function translateSelectedItems(items) {
   const list = (items && items.length > 0 ? items : getSelectedItems()).filter(Boolean);
   if (list.length === 0) {
-    Zotero.alert(null, "Antigravity", "请先在文献库中选中至少一篇包含 PDF 的文献。");
+    Zotero.alert(null, "Antigravity", "请先在文献库中选中至少一篇文献或具体的 PDF 附件。");
     return;
   }
 
-  // Deduplicate by parent item key so selecting both parent & PDF only translates once
-  const uniqueParents = [];
-  const seenKeys = new Set();
-  for (const it of list) {
-    const { parentItem, pdfAttachment } = Zotero.Antigravity.Translator.resolveParentAndPdf(it);
-    if (parentItem && pdfAttachment && !seenKeys.has(parentItem.key)) {
-      seenKeys.add(parentItem.key);
-      uniqueParents.push(parentItem);
+  const Translator = Zotero.Antigravity.Translator;
+  const targets = []; // [{ parentItem, pdfAttachment, label }]
+  const seenPdfKeys = new Set();
+
+  // If user selected a single parent item with multiple PDFs (e.g. Main + Extended Data), let them choose!
+  if (list.length === 1 && !(list[0].isAttachment && list[0].isAttachment())) {
+    const parentItem = list[0];
+    const pdfs = Translator.listPdfAttachments(parentItem);
+    if (pdfs.length > 1 && Services && Services.prompt && typeof Services.prompt.select === "function") {
+      const choices = [`[全部翻译] 依次翻译全部 ${pdfs.length} 个 PDF 文件`].concat(
+        pdfs.map((att, idx) => `${idx + 1}. ${Translator.getAttachmentDisplayName(att)}`)
+      );
+      const selected = {};
+      const ok = Services.prompt.select(
+        Zotero.getMainWindow(),
+        "Antigravity：选择要翻译的文件",
+        "该文献条目下包含多个 PDF 附件（如正文与 Extended Data），请选择要翻译的文件：",
+        choices,
+        selected
+      );
+      if (!ok) return;
+      if (selected.value === 0) {
+        for (const att of pdfs) {
+          seenPdfKeys.add(att.key);
+          targets.push({ parentItem, pdfAttachment: att, label: Translator.getAttachmentDisplayName(att) });
+        }
+      } else {
+        const chosen = pdfs[selected.value - 1];
+        if (chosen) {
+          seenPdfKeys.add(chosen.key);
+          targets.push({ parentItem, pdfAttachment: chosen, label: Translator.getAttachmentDisplayName(chosen) });
+        }
+      }
     }
   }
 
-  if (uniqueParents.length === 0) {
-    Zotero.alert(null, "Antigravity", "所选文献中未找到可翻译的本地 PDF 附件。");
+  // Otherwise resolve each selected item (supporting direct selection of specific PDF attachments!)
+  if (targets.length === 0) {
+    for (const it of list) {
+      const { parentItem, pdfAttachment } = Translator.resolveParentAndPdf(it);
+      if (parentItem && pdfAttachment && !seenPdfKeys.has(pdfAttachment.key)) {
+        seenPdfKeys.add(pdfAttachment.key);
+        targets.push({
+          parentItem,
+          pdfAttachment,
+          label: Translator.getAttachmentDisplayName(pdfAttachment),
+        });
+      }
+    }
+  }
+
+  if (targets.length === 0) {
+    Zotero.alert(null, "Antigravity", "所选条目中未找到可翻译的本地 PDF 附件。");
     return;
   }
 
-  setToolbarTranslatingState(true, `Antigravity：正在翻译（共 ${uniqueParents.length} 篇）...`);
+  setToolbarTranslatingState(true, `Antigravity：正在翻译（共 ${targets.length} 个文件）...`);
   let succeeded = 0;
   const failures = [];
   try {
-    for (let i = 0; i < uniqueParents.length; i++) {
-      const parentItem = uniqueParents[i];
-      const title = (parentItem.getField && parentItem.getField("title")) || parentItem.key;
-      setToolbarTranslatingState(true, `Antigravity：正在翻译第 ${i + 1}/${uniqueParents.length} 篇《${title.slice(0, 28)}》...`);
+    for (let i = 0; i < targets.length; i++) {
+      const { parentItem, pdfAttachment, label } = targets[i];
+      setToolbarTranslatingState(true, `Antigravity：正在翻译第 ${i + 1}/${targets.length} 个文件《${label.slice(0, 28)}》...`);
       try {
-        await Zotero.Antigravity.Translator.translatePaperItem(parentItem);
+        await Translator.translatePaperItem(pdfAttachment, { pdfAttachmentKey: pdfAttachment.key });
         succeeded++;
         Zotero.Antigravity.SidebarUI.refreshActiveSidebar(parentItem.key);
       } catch (err) {
-        failures.push(`${title}: ${err && err.message ? err.message : String(err)}`);
+        failures.push(`${label}: ${err && err.message ? err.message : String(err)}`);
       }
     }
   } finally {
@@ -198,7 +237,7 @@ async function translateSelectedItems(items) {
   if (failures.length > 0) {
     Zotero.alert(
       null,
-      `Antigravity 翻译结果（成功 ${succeeded}/${uniqueParents.length}）`,
+      `Antigravity 翻译结果（成功 ${succeeded}/${targets.length}）`,
       failures.join("\n\n")
     );
   }
@@ -236,7 +275,11 @@ function registerContextMenus(id, chromeBase) {
             onCommand: (_event, context) => {
               const item = (context && context.items && context.items[0]) || getSelectedPrimaryItem();
               if (item) {
-                Zotero.Antigravity.SidebarUI.openTabForItem(item, "translation", { autoPreviewExtract: true });
+                const { parentItem, pdfAttachment } = Zotero.Antigravity.Translator.resolveParentAndPdf(item);
+                Zotero.Antigravity.SidebarUI.openAndFocusSidebar(parentItem || item, "translation", {
+                  autoPreviewExtract: true,
+                  pdfKey: pdfAttachment ? pdfAttachment.key : null,
+                });
               }
             },
           },
@@ -246,12 +289,15 @@ function registerContextMenus(id, chromeBase) {
             onCommand: (_event, context) => {
               const item = (context && context.items && context.items[0]) || getSelectedPrimaryItem();
               if (!item) return;
-              const { parentItem } = Zotero.Antigravity.Translator.resolveParentAndPdf(item);
-              const att = Zotero.Antigravity.Translator.findExistingTranslationAttachment(parentItem);
+              const { parentItem, pdfAttachment } = Zotero.Antigravity.Translator.resolveParentAndPdf(item);
+              const att = Zotero.Antigravity.Translator.findExistingTranslationAttachment(
+                parentItem,
+                pdfAttachment ? pdfAttachment.key : null
+              );
               if (att && Zotero.Reader && Zotero.Reader.open) {
                 Zotero.Reader.open(att.id);
               } else {
-                Zotero.alert(null, "Antigravity", "该文献尚未生成译文附件，请先点击「一键翻译所选文献」。");
+                Zotero.alert(null, "Antigravity", "该文件尚未生成译文附件，请先点击「一键翻译所选文献」。");
               }
             },
           },

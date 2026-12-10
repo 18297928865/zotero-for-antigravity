@@ -118,45 +118,76 @@
     }
   }
 
-  async function saveAlignment(paperKey, alignmentData) {
+  function makeCacheKey(parentKey, pdfKey) {
+    const p = String(parentKey || "").trim();
+    const a = String(pdfKey || "").trim();
+    return a ? `${p}__${a}` : p;
+  }
+
+  async function saveAlignment(paperKey, alignmentData, pdfKey = null) {
     syncLimitsFromSettings();
-    const dir = await getPaperCacheDir(paperKey);
+    const cacheKey = makeCacheKey(paperKey, pdfKey || (alignmentData && alignmentData.pdfAttachmentKey));
+    const dir = await getPaperCacheDir(cacheKey);
     if (dir) {
       const filePath = PathUtils.join(dir, "alignment.json");
       await writeJsonFile(filePath, alignmentData);
     }
-    alignmentLRU.set(paperKey, alignmentData);
+    alignmentLRU.set(cacheKey, alignmentData);
     scheduleIdleTrim();
   }
 
-  async function loadAlignment(paperKey) {
+  async function loadAlignment(paperKey, pdfKey = null) {
     syncLimitsFromSettings();
-    const cached = alignmentLRU.get(paperKey);
-    if (cached) {
-      scheduleIdleTrim();
-      return cached;
+    const candidates = [];
+    if (pdfKey) candidates.push(makeCacheKey(paperKey, pdfKey));
+    candidates.push(String(paperKey));
+
+    for (const cacheKey of candidates) {
+      const cached = alignmentLRU.get(cacheKey);
+      if (cached) {
+        if (!pdfKey || !cached.pdfAttachmentKey || cached.pdfAttachmentKey === pdfKey) {
+          scheduleIdleTrim();
+          return cached;
+        }
+      }
+      const dir = await getPaperCacheDir(cacheKey);
+      if (!dir) continue;
+      const data = await readJsonFile(PathUtils.join(dir, "alignment.json"));
+      if (data) {
+        if (!pdfKey || !data.pdfAttachmentKey || data.pdfAttachmentKey === pdfKey) {
+          alignmentLRU.set(cacheKey, data);
+          scheduleIdleTrim();
+          return data;
+        }
+      }
     }
-    const dir = await getPaperCacheDir(paperKey);
-    if (!dir) return null;
-    const data = await readJsonFile(PathUtils.join(dir, "alignment.json"));
-    if (data) {
-      alignmentLRU.set(paperKey, data);
-      scheduleIdleTrim();
-    }
-    return data;
+    return null;
   }
 
-  async function hasAlignment(paperKey) {
-    if (alignmentLRU.get(paperKey)) return true;
-    const base = getBaseCacheDir();
-    if (!base || typeof IOUtils === "undefined") return false;
-    const safeKey = String(paperKey).replace(/[^A-Za-z0-9_-]/g, "_");
-    const filePath = PathUtils.join(base, "papers", safeKey, "alignment.json");
-    try {
-      return await IOUtils.exists(filePath);
-    } catch (_e) {
-      return false;
+  async function hasAlignment(paperKey, pdfKey = null) {
+    const candidates = pdfKey ? [makeCacheKey(paperKey, pdfKey), String(paperKey)] : [String(paperKey)];
+    for (const cacheKey of candidates) {
+      const cached = alignmentLRU.get(cacheKey);
+      if (cached && (!pdfKey || !cached.pdfAttachmentKey || cached.pdfAttachmentKey === pdfKey)) {
+        return true;
+      }
+      const base = getBaseCacheDir();
+      if (!base || typeof IOUtils === "undefined") continue;
+      const safeKey = String(cacheKey).replace(/[^A-Za-z0-9_-]/g, "_");
+      const filePath = PathUtils.join(base, "papers", safeKey, "alignment.json");
+      try {
+        if (await IOUtils.exists(filePath)) {
+          if (cacheKey === String(paperKey) && pdfKey) {
+            const data = await readJsonFile(filePath);
+            if (data && data.pdfAttachmentKey && data.pdfAttachmentKey !== pdfKey) continue;
+          }
+          return true;
+        }
+      } catch (_e) {
+        // continue
+      }
     }
+    return false;
   }
 
   async function saveChatHistory(paperKey, history) {
@@ -195,8 +226,13 @@
   }
 
   function evictPaperFromRam(paperKey) {
-    alignmentLRU.delete(paperKey);
-    chatLRU.delete(paperKey);
+    const prefix = String(paperKey || "");
+    for (const k of alignmentLRU.keys()) {
+      if (k === prefix || k.startsWith(prefix + "__")) alignmentLRU.delete(k);
+    }
+    for (const k of chatLRU.keys()) {
+      if (k === prefix || k.startsWith(prefix + "__")) chatLRU.delete(k);
+    }
   }
 
   function clearRamCaches() {
@@ -237,6 +273,7 @@
 
   NS.MemoryManager = {
     BoundedLRU,
+    makeCacheKey,
     getBaseCacheDir,
     ensureDir,
     getPaperCacheDir,
