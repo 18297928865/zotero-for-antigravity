@@ -540,7 +540,7 @@
       }
 
       // Build complete aligned paragraphs
-      const alignedParagraphs = parsed.paragraphs.map((p) => ({
+      let alignedParagraphs = parsed.paragraphs.map((p) => ({
         id: p.id,
         page: p.page,
         section: p.section,
@@ -551,10 +551,108 @@
         zh: translatedMap.get(p.id) || p.text,
       }));
 
+      // Mandatory Step 3/5: Per-paragraph post-translation sentence integrity & split-sentence audit + auto-repair
+      let integrityReport = null;
+      if (NS.IntegrityChecker && typeof NS.IntegrityChecker.auditTranslatedParagraphs === "function") {
+        updateProgress(`3/5 正在逐段检测 ${alignedParagraphs.length} 个译文分段是否存在残缺或完整句子被拆分...`);
+        let audit = NS.IntegrityChecker.auditTranslatedParagraphs(alignedParagraphs);
+        let repairedCount = 0;
+
+        if (!audit.ok) {
+          const repairIds = new Set();
+
+          // 1. Automatically merge any split-sentence pairs back into complete paragraphs
+          if (audit.splitPairs && audit.splitPairs.length > 0) {
+            const mergedRes = NS.IntegrityChecker.mergeSplitPairs(alignedParagraphs, audit.splitPairs);
+            alignedParagraphs = mergedRes.paragraphs;
+            for (const id of mergedRes.mergedIds) repairIds.add(id);
+
+            // Re-sync figure captionParagraphId / afterParagraphId after re-indexing
+            for (const fig of parsed.figures || []) {
+              if (!fig.label) continue;
+              const matchCap = alignedParagraphs.find(
+                (p) => p.isCaption && p.figureLabel === fig.label && (!fig.captionPage || p.page === fig.captionPage)
+              );
+              if (matchCap) {
+                fig.captionParagraphId = matchCap.id;
+                fig.afterParagraphId = matchCap.id;
+              }
+            }
+          }
+
+          // 2. Also collect any single paragraphs whose Chinese translation still has truncation/unbalanced brackets
+          const postMergeAudit = NS.IntegrityChecker.auditTranslatedParagraphs(alignedParagraphs);
+          for (const itemIssue of postMergeAudit.paragraphIssues || []) {
+            if (itemIssue && itemIssue.id) repairIds.add(itemIssue.id);
+          }
+
+          const toRepair = alignedParagraphs.filter((p) => repairIds.has(p.id)).slice(0, 20);
+          if (toRepair.length > 0) {
+            updateProgress(
+              `3/5 检测到 ${toRepair.length} 处断句/残缺分段，正在自动合并并重新完整翻译修复...`
+            );
+            try {
+              const repairBatch = toRepair.map((p) => ({
+                id: p.id,
+                page: p.page,
+                isHeading: p.isHeading,
+                isCaption: p.isCaption,
+                text: p.en,
+              }));
+              const repairPromptObj = buildBatchPrompt({
+                batch: repairBatch,
+                batchIndex: 0,
+                totalBatches: 1,
+                title: paperTitle,
+                outline,
+                presetPrompt:
+                  preset.prompt +
+                  "\n\n【强制完整性修复指令】以下段落是经过断句合并与完整性复检后需要修复的分段。请严格逐字完整翻译每一段，确保每段首尾句子语义完整、括号成对闭合、绝不截断句子或遗漏末尾成分。",
+                glossaryHint,
+                prevContextPairs: [],
+              });
+              const repairRes = await NS.AIClient.generate({
+                task: "translate",
+                providerId: options.providerId,
+                model: options.model,
+                systemPrompt: repairPromptObj.systemPrompt,
+                prompt: repairPromptObj.prompt,
+              });
+              const repairedMap = parseTaggedTranslation(repairRes.text, repairBatch);
+              for (const p of alignedParagraphs) {
+                if (repairedMap.has(p.id)) {
+                  p.zh = repairedMap.get(p.id);
+                  repairedCount++;
+                }
+              }
+            } catch (_repairErr) {
+              // Non-fatal: keep merged/existing text and record remaining issues in integrityReport
+            }
+          }
+
+          audit = NS.IntegrityChecker.auditTranslatedParagraphs(alignedParagraphs);
+        }
+
+        integrityReport = {
+          ok: audit.ok,
+          totalChecked: audit.totalChecked,
+          passedCount: audit.passedCount,
+          repairedCount,
+          issueParagraphCount: audit.issueParagraphCount,
+          splitPairCount: audit.splitPairCount,
+          remainingIssueIds: (audit.paragraphIssues || []).map((x) => x.id),
+          summary:
+            repairedCount > 0
+              ? `${audit.summary}（已自动修复 ${repairedCount} 处）`
+              : audit.summary,
+        };
+        updateProgress(`3/5 完整性检测完成：${integrityReport.summary}`);
+      }
+
       // Optional post-translation summary/audit strictly at the end
       let postSummary = "";
       if (preset.appendSummaryAtEnd) {
-        updateProgress("3/4 正在生成文末汇报总结与核心要点...");
+        updateProgress("4/5 正在生成文末汇报总结与核心要点...");
         try {
           postSummary = await buildPostSummary({
             title: paperTitle,
@@ -567,7 +665,7 @@
           postSummary = "";
         }
       } else {
-        updateProgress("3/4 正在组装双语对齐索引与嵌入论文插图...");
+        updateProgress("4/5 正在组装双语对齐索引与嵌入论文插图...");
       }
 
       // Convert extracted figure files to compact data URIs ONLY for the self-contained HTML attachment
@@ -600,6 +698,7 @@
         paragraphs: alignedParagraphs,
         figures: parsed.figures || [], // disk paths only -> minimal memory
         postSummary,
+        integrityReport,
       };
 
       await NS.MemoryManager.saveAlignment(paperKey, alignmentRecord, pdfKey || pdfAttachment.key);
@@ -623,7 +722,7 @@
 
       let attachment = null;
       if (settings.autoAttachTranslation !== false) {
-        updateProgress(`4/4 正在将《${attachBaseName || paperTitle}》译文放入原文献附件...`);
+        updateProgress(`5/5 正在将《${attachBaseName || paperTitle}》译文放入原文献附件...`);
         attachment = await attachTranslatedHtmlToZotero(
           parentItem,
           htmlContent,

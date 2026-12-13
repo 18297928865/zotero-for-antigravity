@@ -108,6 +108,7 @@ function loadPluginModules(rootURI) {
     "chrome/content/modules/ai-client.js",
     "chrome/content/modules/alignment.js",
     "chrome/content/modules/html-renderer.js",
+    "chrome/content/modules/integrity-checker.js",
     "chrome/content/modules/translator.js",
     "chrome/content/modules/notes-service.js",
     "chrome/content/modules/reader-hooks.js",

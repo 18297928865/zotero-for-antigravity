@@ -195,6 +195,76 @@ class TestAntigravityBridge(unittest.TestCase):
             self.assertIn("mitochondrial stress signaling on page 1", joined)
             self.assertIn("mitochondrial stress signaling on page 3", joined)
 
+    def test_nature_page1_single_right_column_block_and_cross_page_uppercase_continuation(self):
+        """Reproduce exact DELE1 Nature p.1 layout: full-width abstract + left col bottom heading/start + 1 tall right col block + p.2 uppercase acronym continuation."""
+        import pymupdf as fitz
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_path = Path(tmpdir) / "dele1_page1_layout.pdf"
+            doc = fitz.open()
+
+            # Page 1: full-width title + abstract, left column (2 blocks), right column (ONLY 1 tall block!)
+            p1 = doc.new_page(width=595, height=842)
+            p1.insert_textbox(fitz.Rect(50, 40, 545, 90), "A pathway coordinated by DELE1 relays mitochondrial stress", fontsize=15)
+            p1.insert_textbox(
+                fitz.Rect(50, 100, 545, 220),
+                "Mitochondrial fidelity is tightly linked to overall cellular homeostasis in ageing and various pathologies.",
+                fontsize=10.5,
+            )
+            # Left column: bottom heading + start of sentence ending mid-paren "m-chlorophenyl"
+            p1.insert_textbox(fitz.Rect(50, 250, 280, 450), "Despite their partial autonomy, mitochondria do not encode stress-response genes.", fontsize=10)
+            p1.insert_textbox(fitz.Rect(50, 470, 280, 500), "Genome-wide perturbation screens", fontsize=12)
+            p1.insert_textbox(
+                fitz.Rect(50, 510, 280, 740),
+                "Whereas treating HAP1 cells with tunicamycin, CDDO or CCCP (carbonyl cyanide m-chlorophenyl",
+                fontsize=10,
+            )
+            # Right column: ONLY 1 single tall paragraph starting at y=250 (smaller y than left column's heading!)
+            p1.insert_textbox(
+                fitz.Rect(310, 250, 545, 740),
+                "hydrazone) did not trigger profound changes in HSPD1, all of these stressors led to a strong induction of CHOP. Tunicamycin highlighted genes associated with ER quality control, as well as the canonical",
+                fontsize=10,
+            )
+
+            # Page 2: floating Figure 1 caption at top + uppercase acronym continuation "UPR pathway components..."
+            p2 = doc.new_page(width=595, height=842)
+            p2.insert_textbox(
+                fitz.Rect(50, 60, 545, 130),
+                "Fig. 1 | Orthogonal genome-wide screens identify DELE1 and HRI as key regulators.",
+                fontsize=9.5,
+            )
+            p2.insert_textbox(
+                fitz.Rect(50, 160, 545, 260),
+                "UPR (unfolded protein response) sensor PERK and transcription factor XBP1.",
+                fontsize=10,
+            )
+
+            doc.save(str(pdf_path))
+            doc.close()
+
+            res = run_bridge(
+                {
+                    "action": "parse-pdf",
+                    "pdfPath": str(pdf_path),
+                    "outputDir": str(Path(tmpdir) / "out"),
+                    "extractFigures": False,
+                }
+            )
+            self.assertTrue(res["ok"], res)
+            paras = res["paragraphs"]
+            joined = "\n".join(p["text"] for p in paras)
+
+            # Heading must come BEFORE the paragraph starting "Whereas treating..."
+            self.assertLess(joined.index("Genome-wide perturbation screens"), joined.index("Whereas treating HAP1"))
+            # Left-column end + right-column start + page-2 uppercase acronym continuation MUST all be stitched into ONE unbroken paragraph!
+            merged_hits = [
+                p["text"]
+                for p in paras
+                if "m-chlorophenyl hydrazone)" in p["text"]
+                and "as well as the canonical UPR (unfolded protein response)" in p["text"]
+            ]
+            self.assertEqual(len(merged_hits), 1, f"Expected 1 fully stitched paragraph, got: {[p['text'] for p in paras]}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -359,33 +359,114 @@ def _is_orphan_figure_label_noise(text: str, is_heading: bool, is_caption: bool)
     return False
 
 
+def _is_sentence_incomplete(text: str) -> bool:
+    """Detect whether an English body paragraph ended mid-sentence (broken across column/page/figure)."""
+    s = (text or "").rstrip()
+    if not s:
+        return False
+    # Unclosed parentheses or square brackets -> definitely broken mid-sentence
+    if s.count("(") > s.count(")") or s.count("[") > s.count("]"):
+        return True
+    # Soft hyphen at end
+    if s.endswith("-") and len(s) >= 2 and s[-2].isalpha():
+        return True
+    # Strip trailing citation superscripts/brackets/closing quotes to check real sentence terminator
+    core = re.sub(r"(?:[\s\"”’\)\]]+|(?<=[.!?])\d+(?:[–—,\-]\d+)*)+$", "", s).rstrip()
+    if not core:
+        return False
+    # Ends with comma, semicolon, or conjunction/preposition/article/determiner -> definitely incomplete
+    if re.search(r"[,;]$", core):
+        return True
+    if re.search(
+        r"\b(?:the|a|an|of|in|on|at|to|for|with|by|from|as|and|or|nor|but|that|which|who|whose|where|when|while|whereas|although|though|because|since|into|onto|upon|over|under|between|among|through|during|without|within|via|than|its|their|our|his|her|these|those|this|such|both|either|neither|canonical|classic|classical|well-known|following|including)\s*$",
+        core,
+        re.I,
+    ):
+        return True
+    # Does NOT end with terminal sentence punctuation (. ! ? : or footnote number after punctuation)
+    if not re.search(r"[.!?:。！？]$", core):
+        # Allow trailing citation digits right after a period like "response2,8." or "genes10." -> handled above;
+        # if it ends with a plain word + digits without period (e.g. "pathologies1–3" without "."), still check if last char is not terminal
+        if not re.search(r"[.!?][0-9,\-–—\s]*$", s):
+            return True
+    return False
+
+
+def _starts_like_continuation(text: str, prev_text: str = "") -> bool:
+    """Check whether a paragraph begins mid-sentence (continuing the previous paragraph)."""
+    s = (text or "").lstrip()
+    if not s:
+        return False
+    # Starts with lowercase letter (e.g. "hydrazone) did not...", "reactivation comes...")
+    if s[0].islower():
+        return True
+    # Starts with stray closing punctuation/bracket (e.g. ") and...", ", which...")
+    if s[0] in "),;:]":
+        return True
+    # Closes an unclosed parenthesis/bracket from previous paragraph
+    if prev_text:
+        if prev_text.count("(") > prev_text.count(")") and ")" in s[:120]:
+            first_close = s.find(")")
+            first_open = s.find("(")
+            if first_close != -1 and (first_open == -1 or first_close < first_open):
+                return True
+        if prev_text.count("[") > prev_text.count("]") and "]" in s[:120]:
+            first_close = s.find("]")
+            first_open = s.find("[")
+            if first_close != -1 and (first_open == -1 or first_close < first_open):
+                return True
+    return False
+
+
+def _join_texts(prev_text: str, cur_text: str) -> str:
+    p = prev_text.rstrip()
+    c = cur_text.lstrip()
+    if p.endswith("-") and len(p) >= 2 and p[-2].isalpha():
+        return p[:-1] + c
+    return p + " " + c
+
+
 def _merge_broken_paragraphs(paragraphs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
-    """Rejoin body paragraphs split across column breaks or page breaks."""
+    """Rejoin body paragraphs split across column breaks, page breaks, or intervening floating figure captions."""
     if not paragraphs:
         return ([], 0)
     merged: list[dict[str, Any]] = []
     merge_count = 0
+
     for p in paragraphs:
-        if (
-            merged
-            and not p["isHeading"]
-            and not p["isCaption"]
-            and not merged[-1]["isHeading"]
-            and not merged[-1]["isCaption"]
-            and p["page"] - merged[-1]["page"] <= 1
-        ):
-            prev_text = merged[-1]["text"].rstrip()
-            cur_text = p["text"].lstrip()
-            prev_unterminated = bool(prev_text) and not re.search(r"[.!?:;\"”’)\]]$", prev_text)
-            cur_starts_lower = bool(cur_text) and cur_text[0].islower()
-            if prev_unterminated and cur_starts_lower:
-                if prev_text.endswith("-") and len(prev_text) >= 2 and prev_text[-2].isalpha():
-                    merged[-1]["text"] = prev_text[:-1] + cur_text
-                else:
-                    merged[-1]["text"] = prev_text + " " + cur_text
-                merge_count += 1
-                continue
+        is_body = (not p["isHeading"]) and (not p["isCaption"])
+        if is_body and merged:
+            # Look backward for the most recent body paragraph (allowing at most 2 floating captions in between!)
+            target_idx = -1
+            captions_between = 0
+            for back_idx in range(len(merged) - 1, -1, -1):
+                cand = merged[back_idx]
+                if cand["isCaption"]:
+                    captions_between += 1
+                    if captions_between > 3:
+                        break
+                    continue
+                if cand["isHeading"]:
+                    # Never merge across a real section heading
+                    break
+                target_idx = back_idx
+                break
+
+            if target_idx >= 0:
+                prev_para = merged[target_idx]
+                if p["page"] - prev_para["page"] <= 2:
+                    prev_incomplete = _is_sentence_incomplete(prev_para["text"])
+                    cur_cont = _starts_like_continuation(p["text"], prev_para["text"])
+                    # Merge if:
+                    # 1. Previous paragraph clearly ended mid-sentence (even if continuation starts with uppercase acronym like UPR/CHOP/Fig.!)
+                    # 2. Or current paragraph clearly starts mid-sentence (lowercase / stray closing paren)
+                    if prev_incomplete or (captions_between == 0 and cur_cont):
+                        prev_para["text"] = _join_texts(prev_para["text"], p["text"])
+                        merge_count += 1
+                        continue
+
         merged.append(p)
+
     # Re-index sequentially so IDs remain clean P0001..Pnnnn
     for idx, p in enumerate(merged, 1):
         p["id"] = f"P{idx:04d}"
@@ -423,11 +504,34 @@ def _sort_blocks_reading_order(blocks: list[dict[str, Any]], page_width: float, 
     if not filtered:
         return []
 
-    # Check if page actually has two-column layout
-    left_narrow = [b for b in filtered if b["bbox"][2] <= mid_x + page_width * 0.04 and (b["bbox"][2] - b["bbox"][0]) < page_width * 0.55]
-    right_narrow = [b for b in filtered if b["bbox"][0] >= mid_x - page_width * 0.04 and (b["bbox"][2] - b["bbox"][0]) < page_width * 0.55]
+    # Check if page actually has two-column layout:
+    # Support BOTH >=2 blocks per column AND pages like Nature p.1 where one column has only 1 tall paragraph!
+    left_narrow = [
+        b
+        for b in filtered
+        if b["bbox"][2] <= mid_x + page_width * 0.05 and (b["bbox"][2] - b["bbox"][0]) < page_width * 0.56
+    ]
+    right_narrow = [
+        b
+        for b in filtered
+        if b["bbox"][0] >= mid_x - page_width * 0.05 and (b["bbox"][2] - b["bbox"][0]) < page_width * 0.56
+    ]
 
-    is_two_column = len(left_narrow) >= 2 and len(right_narrow) >= 2
+    has_side_by_side_overlap = False
+    for lb in left_narrow:
+        ly0, ly1 = lb["bbox"][1], lb["bbox"][3]
+        for rb in right_narrow:
+            ry0, ry1 = rb["bbox"][1], rb["bbox"][3]
+            overlap_y = min(ly1, ry1) - max(ly0, ry0)
+            if overlap_y >= 12.0:
+                has_side_by_side_overlap = True
+                break
+        if has_side_by_side_overlap:
+            break
+
+    is_two_column = (len(left_narrow) >= 2 and len(right_narrow) >= 2) or (
+        len(left_narrow) >= 1 and len(right_narrow) >= 1 and has_side_by_side_overlap
+    )
     if not is_two_column:
         return sorted(filtered, key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
 

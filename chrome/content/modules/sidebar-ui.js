@@ -583,13 +583,56 @@
     filterRow.appendChild(pageSel);
     panel.appendChild(filterRow);
 
-    // Compact color legend so Figure refs, Captions, and Literature citations are immediately distinguishable
+    // Compact color legend + per-paragraph sentence integrity badge
     const legend = el(doc, "div", { className: "ag-color-legend" });
     legend.appendChild(el(doc, "span", { className: "ag-leg-body" }, "正文"));
     legend.appendChild(el(doc, "span", { className: "ag-inline-figref" }, "图片引用"));
     legend.appendChild(el(doc, "span", { className: "ag-leg-caption" }, "图注"));
     legend.appendChild(el(doc, "span", { className: "ag-inline-citeref" }, "参考文献"));
+    if (NS.IntegrityChecker && typeof NS.IntegrityChecker.auditTranslatedParagraphs === "function") {
+      const checkBtn = el(
+        doc,
+        "button",
+        {
+          type: "button",
+          className: "ag-link-btn",
+          style: "margin-left:auto;",
+          onClick: () => {
+            const report = NS.IntegrityChecker.auditTranslatedParagraphs(alignment.paragraphs || []);
+            statusBar.style.display = "block";
+            if (report.ok) {
+              statusBar.textContent = "✓ " + report.summary;
+            } else {
+              const details = (report.paragraphIssues || [])
+                .slice(0, 6)
+                .map((x) => `${x.id}(p.${x.page || "?"}): ${x.issues.map((i) => i.message).join("；")}`)
+                .join("\n");
+              statusBar.textContent = `⚠ ${report.summary}\n${details}\n提示：点击「翻译所选文件」可按新版排版引擎自动合并修复。`;
+            }
+          },
+        },
+        "复检断句"
+      );
+      legend.appendChild(checkBtn);
+    }
     panel.appendChild(legend);
+
+    if (alignment.integrityReport && alignment.integrityReport.summary) {
+      const rep = alignment.integrityReport;
+      panel.appendChild(
+        el(
+          doc,
+          "div",
+          {
+            className: "ag-status",
+            style: rep.ok
+              ? "background:rgba(16,185,129,0.10);border-color:rgba(16,185,129,0.35);color:#047857;"
+              : "background:rgba(245,158,11,0.12);border-color:rgba(245,158,11,0.45);color:#b45309;",
+          },
+          (rep.ok ? "✓ " : "⚠ ") + rep.summary
+        )
+      );
+    }
 
     const listEl = el(doc, "div", { className: "ag-trans-list" });
     panel.appendChild(listEl);
