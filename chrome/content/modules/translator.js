@@ -371,10 +371,16 @@
     const cacheKey = NS.MemoryManager.makeCacheKey(parentItem.key, pdfAttachment.key);
     const cacheDir = await NS.MemoryManager.getPaperCacheDir(cacheKey);
 
+    const allPdfs = listPdfAttachments(parentItem);
+    const pdfLabel = getAttachmentDisplayName(pdfAttachment);
+    const rawItemTitle = (parentItem.getField && parentItem.getField("title")) || "";
+    const isLikelySupplementPdf = /(?:extended\s+data|supplementary|supplemental|appendix|si\b)/i.test(pdfLabel);
+
     const parsed = await NS.Bridge.invokeBridge({
       action: "parse-pdf",
       pdfPath,
       outputDir: cacheDir,
+      expectedTitle: isLikelySupplementPdf ? "" : rawItemTitle,
       extractFigures: preset.embedFigures !== false,
       figureDpi: Number(settings.figureDpi || 150),
       skipReferences: preset.skipReferences !== false,
@@ -388,9 +394,7 @@
       throw new Error("未能从 PDF 中提取有效正文文本（可能为纯扫描件图片型 PDF）。");
     }
 
-    const allPdfs = listPdfAttachments(parentItem);
-    const pdfLabel = getAttachmentDisplayName(pdfAttachment);
-    const itemTitle = (parentItem.getField && parentItem.getField("title")) || parsed.title || pdfLabel || "Untitled";
+    const itemTitle = rawItemTitle || parsed.title || pdfLabel || "Untitled";
     // When an item has multiple PDFs (e.g. Main + Extended Data), include the specific PDF filename cleanly!
     const paperTitle = allPdfs.length > 1 ? `${itemTitle} — ${pdfLabel.replace(/\.pdf$/i, "")}` : itemTitle;
     const attachBaseName = allPdfs.length > 1 ? pdfLabel.replace(/\.pdf$/i, "") : itemTitle;
@@ -448,9 +452,13 @@
       const layoutProfile = parsed.layoutProfile || null;
       const layoutLabel = (layoutProfile && layoutProfile.layoutLabel) || rep.layoutLabel || "单栏排版";
       const cleanedNotice =
-        rep.removedFigureText || rep.removedHeaderFooter || rep.removedNoiseFragments
+        rep.removedFigureText || rep.removedHeaderFooter || rep.removedNoiseFragments || rep.removedAdjacentArticleBlocks
           ? `（已过滤图内文字 ${rep.removedFigureText || 0}、页眉脚注 ${rep.removedHeaderFooter || 0}、噪点 ${
               rep.removedNoiseFragments || 0
+            }${
+              rep.removedAdjacentArticleBlocks
+                ? `、相邻杂志文章片段 ${rep.removedAdjacentArticleBlocks}`
+                : ""
             }，合并断段 ${rep.mergedContinuations || 0}）`
           : "";
 
@@ -707,6 +715,7 @@
         translatedAt,
         pageCount: parsed.pageCount,
         layoutProfile,
+        articleBoundary: parsed.articleBoundary || null,
         preserveOriginalLayout: settings.preserveOriginalLayout !== false,
         skippedSections: parsed.skippedSections || [],
         paragraphs: alignedParagraphs,

@@ -109,13 +109,211 @@ def check_health(payload: dict[str, Any]) -> dict[str, Any]:
 # =============================================================================
 
 SKIP_SECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("references", re.compile(r"^\s*(?:\d+\.?\s+)?(references|bibliography|literature\s+cited|works\s+cited|参考文献)\s*$", re.I)),
+    ("references", re.compile(r"^\s*(?:\d+\.?\s+)?(references(?:\s+and\s+notes)?|bibliography|literature\s+cited|works\s+cited|参考文献)\s*$", re.I)),
     ("acknowledgments", re.compile(r"^\s*(?:\d+\.?\s+)?(acknowledg?ments?|致谢|鸣谢)\s*$", re.I)),
     ("author_contributions", re.compile(r"^\s*(?:\d+\.?\s+)?(author\s+contributions?|contributions?|credit\s+authorship.*|作者贡献)\s*$", re.I)),
     ("funding", re.compile(r"^\s*(?:\d+\.?\s+)?(funding|financial\s+support|grant\s+support|sources?\s+of\s+funding|经费.*|基金.*)\s*$", re.I)),
     ("competing_interests", re.compile(r"^\s*(?:\d+\.?\s+)?(competing\s+interests?|conflicts?\s+of\s+interest|declaration\s+of\s+(?:competing\s+)?interests?|disclosure\s+statement|利益冲突)\s*$", re.I)),
     ("additional_info", re.compile(r"^\s*(?:additional\s+information|peer\s+review\s+information|reprints\s+and\s+permissions|publisher['’]?s\s+note|reporting\s+summary|nature\s+portfolio\s*\|\s*reporting\s+summary)\s*$", re.I)),
 ]
+
+# Magazine / journal-issue article-type kickers that signal a new article boundary
+MAGAZINE_KICKER_RE = re.compile(
+    r"^\s*(?:"
+    r"ARTICLES?|LETTERS?|REPORTS?|RESEARCH\s+ARTICLES?|RESEARCH\s+REPORTS?|"
+    r"BRIEF\s+COMMUNICATIONS?|SHORT\s+COMMUNICATIONS?|PERSPECTIVES?|REVIEWS?|"
+    r"NEWS\s*&\s*VIEWS|BREVIA|TECHNICAL\s+COMMENTS?|ORIGINAL\s+ARTICLES?|"
+    r"CORRESPONDENCE|EDITORIAL|COMMENTARY|FEATURES?|ANALYSIS|RESOURCE"
+    r")\s*$",
+    re.I,
+)
+
+# Legitimate post-reference sections belonging to the SAME paper (e.g., Nature Methods & Extended Data)
+SAME_PAPER_APPENDIX_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:Online\s+)?Methods?|Materials?\s+and\s+Methods?|STAR\s+Methods?|Experimental\s+Procedures?|"
+    r"Extended\s+Data(?:\s+(?:Fig(?:ure)?s?\.?|Tables?))?|"
+    r"Supplementary\s+(?:Information|Materials?|Figures?|Tables?|Methods?|Notes?|Data)|"
+    r"Supporting\s+Information|Data\s+Availability|Code\s+Availability|"
+    r"Acknowledg?ments?|Author\s+Contributions?|Competing\s+Interests?|Funding|"
+    r"Ethics\s+Declarations?|Additional\s+Information|Reporting\s+Summary"
+    r")\b",
+    re.I,
+)
+
+NUMBERED_REF_ENTRY_RE = re.compile(
+    r"^\s*(?:\[\d{1,3}\]|\d{1,3}\.)\s+[A-Z\u4e00-\u9fff][A-Za-z\-\u4e00-\u9fff]+",
+)
+
+TITLE_STOPWORDS = {
+    "the", "and", "for", "with", "from", "into", "that", "this", "are", "was",
+    "were", "has", "have", "had", "via", "using", "based", "study", "analysis",
+}
+
+
+def _tokenize_title_for_match(text: str) -> list[str]:
+    raw = (text or "").lower()
+    words = re.findall(r"[a-z0-9]{3,}|[\u4e00-\u9fff]", raw)
+    return [w for w in words if w not in TITLE_STOPWORDS]
+
+
+def _title_overlap_ratio(candidate_text: str, expected_tokens: list[str], expected_raw_len: int) -> float:
+    if not expected_tokens or not candidate_text:
+        return 0.0
+    if len(candidate_text) > max(280, int(expected_raw_len * 2.4)):
+        return 0.0
+    cand_tokens = set(_tokenize_title_for_match(candidate_text))
+    if not cand_tokens:
+        return 0.0
+    hits = sum(1 for t in expected_tokens if t in cand_tokens)
+    return hits / max(len(expected_tokens), 1)
+
+
+def _detect_article_start_boundary(
+    first_pages_ordered: list[dict[str, Any]],
+    expected_title: str = "",
+) -> dict[str, Any]:
+    """Detect if a magazine/journal-issue PDF contains part of a PREVIOUS article before our paper's title.
+
+    Priority A: Match Zotero's `expectedTitle` against candidate title blocks (and 2-block split titles)
+                in the first 3 pages.
+    Priority B: Structural fallback — detect a large-font title preceded by clear previous-article tail
+                content (prose paragraphs, numbered references, or previous-article back-matter).
+    """
+    expected_clean = (expected_title or "").strip()
+    expected_tokens = _tokenize_title_for_match(expected_clean) if len(expected_clean) >= 8 else []
+
+    # Priority A: Fuzzy Zotero metadata title match
+    if len(expected_tokens) >= 3:
+        best: dict[str, Any] | None = None
+        for pdata in first_pages_ordered[:3]:
+            p_idx = pdata["pageIdx"]
+            pw, ph = pdata["pw"], pdata["ph"]
+            med = max(pdata["medianFont"], 1.0)
+            blks = pdata["orderedBlocks"]
+            for b_idx, blk in enumerate(blks):
+                text = blk["text"]
+                bbox = blk["bbox"]
+                font_scale = blk["maxFont"] / med
+                # Skip tiny top running headers
+                if bbox[3] <= ph * 0.085 and font_scale < 1.15:
+                    continue
+                if HEADER_FOOTER_LINE_RE.match(text):
+                    continue
+
+                candidates = [(text, font_scale, blk["isBold"])]
+                if b_idx + 1 < len(blks):
+                    nxt = blks[b_idx + 1]
+                    if abs(nxt["maxFont"] - blk["maxFont"]) <= 2.5 and len(text) + len(nxt["text"]) <= 260:
+                        candidates.append(
+                            (text + " " + nxt["text"], max(font_scale, nxt["maxFont"] / med), blk["isBold"] or nxt["isBold"])
+                        )
+
+                for cand_text, cand_scale, cand_bold in candidates:
+                    ratio = _title_overlap_ratio(cand_text, expected_tokens, len(expected_clean))
+                    if ratio < 0.50:
+                        continue
+                    if ratio < 0.65 and cand_scale < 1.25 and not cand_bold:
+                        continue
+                    score = ratio * 2.0 + (0.65 if cand_scale >= 1.25 else 0.0) + (0.2 if cand_bold else 0.0) - p_idx * 0.1
+                    if best is None or score > best["score"]:
+                        best = {
+                            "pageIdx": p_idx,
+                            "blockIdx": b_idx,
+                            "title": cand_text[:180],
+                            "score": score,
+                            "method": "zotero-title-match",
+                        }
+        if best is not None:
+            return best
+
+    # Priority B: Structural magazine-boundary fallback (no Zotero title or no match)
+    prev_tail_evidence = 0
+    prev_prose_count = 0
+    for pdata in first_pages_ordered[:2]:
+        p_idx = pdata["pageIdx"]
+        ph = pdata["ph"]
+        med = max(pdata["medianFont"], 1.0)
+        blks = pdata["orderedBlocks"]
+        for b_idx, blk in enumerate(blks):
+            text = blk["text"]
+            bbox = blk["bbox"]
+            font_scale = blk["maxFont"] / med
+            if HEADER_FOOTER_LINE_RE.match(text) or MAGAZINE_KICKER_RE.match(text):
+                continue
+            if bbox[3] <= ph * 0.085 and font_scale < 1.15:
+                continue
+
+            is_cap, _ = _is_figure_caption_block(text, blk["isBold"])
+            is_generic_sec = bool(SECTION_HEADING_RE.match(text)) and len(text) < 40
+            is_big_title = (
+                font_scale >= 1.40
+                and 18 <= len(text) <= 240
+                and not is_cap
+                and not is_generic_sec
+                and not NUMBERED_REF_ENTRY_RE.match(text)
+            )
+            if is_big_title:
+                if prev_tail_evidence >= 1 or prev_prose_count >= 2:
+                    return {
+                        "pageIdx": p_idx,
+                        "blockIdx": b_idx,
+                        "title": text[:180],
+                        "score": 1.0,
+                        "method": "structural-magazine-boundary",
+                    }
+                # First big title is already at the very start of the PDF -> normal paper!
+                return {"pageIdx": 0, "blockIdx": 0, "title": None, "score": 0.0, "method": "start-of-doc"}
+
+            # Accumulate evidence of a previous article's tail BEFORE the first big title
+            if _detect_skip_category(text) or NUMBERED_REF_ENTRY_RE.match(text) or re.search(
+                r"\b(?:Received|Accepted|Published\s+online)\s*[:\s]\s*\d{1,2}\s+[A-Z]", text, re.I
+            ):
+                prev_tail_evidence += 1
+            elif len(text) >= 55 and not is_cap:
+                prev_prose_count += 1
+
+    return {"pageIdx": 0, "blockIdx": 0, "title": None, "score": 0.0, "method": "start-of-doc"}
+
+
+def _is_next_article_start(
+    blk: dict[str, Any],
+    median_font: float,
+    expected_title_tokens: list[str],
+    expected_title_len: int,
+    is_caption: bool,
+) -> tuple[bool, str | None]:
+    """Detect whether a block appearing AFTER our paper's References / end-of-article markers
+    actually begins a DIFFERENT adjacent magazine article."""
+    text = blk["text"].strip()
+    if not text or is_caption:
+        return (False, None)
+    # Never cut off legitimate same-paper post-reference sections (Nature Methods, Extended Data, etc.)
+    if SAME_PAPER_APPENDIX_RE.match(text):
+        return (False, None)
+    if NUMBERED_REF_ENTRY_RE.match(text):
+        return (False, None)
+    if HEADER_FOOTER_LINE_RE.match(text) or FOOTNOTE_AFFILIATION_RE.match(text):
+        return (False, None)
+
+    # 1. Explicit magazine article-type kicker (REPORTS, LETTERS, ARTICLES, RESEARCH ARTICLE, NEWS & VIEWS...)
+    if MAGAZINE_KICKER_RE.match(text):
+        return (True, "magazine-kicker")
+
+    # 2. A fresh Abstract / Introduction heading after our References -> unmistakably a new article
+    if re.match(r"^\s*(?:Abstract|Introduction|Summary)\s*$", text, re.I):
+        return (True, "new-article-front-section")
+
+    # 3. Large title-sized font heading distinct from our own paper's title
+    font_scale = blk["maxFont"] / max(median_font, 1.0)
+    if font_scale >= 1.32 and 16 <= len(text) <= 240:
+        # Make sure it's not a repetition of our own paper's title
+        if expected_title_tokens and _title_overlap_ratio(text, expected_title_tokens, expected_title_len) >= 0.55:
+            return (False, None)
+        if not re.match(r"^[\d\W]+$", text):
+            return (True, "large-font-new-title")
+
+    return (False, None)
 
 # Running journal headers/footers, repository/PMC/preprint watermarks, publisher metadata lines
 HEADER_FOOTER_LINE_RE = re.compile(
@@ -809,6 +1007,8 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
     figure_dpi = int(payload.get("figureDpi", 150))
     skip_refs = bool(payload.get("skipReferences", True))
     skip_backmatter = bool(payload.get("skipBackmatter", True))
+    expected_title = str(payload.get("expectedTitle") or "").strip()
+    expected_title_tokens = _tokenize_title_for_match(expected_title) if len(expected_title) >= 8 else []
 
     if importlib.util.find_spec("pymupdf") is None and importlib.util.find_spec("fitz") is None:
         return _parse_pdf_fallback_pypdf(pdf_path, skip_refs=skip_refs, skip_backmatter=skip_backmatter)
@@ -821,6 +1021,58 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
         # Pass 1: detect repeated cross-page running headers/footers/margin watermarks automatically
         exact_repeated_chrome, margin_repeated_chrome = _detect_repeated_running_chrome(doc, fitz)
 
+        # Helper to extract and reading-order-sort a single page
+        def _extract_sorted_page(p_idx: int) -> dict[str, Any]:
+            pg = doc[p_idx]
+            pw_i, ph_i = pg.rect.width, pg.rect.height
+            raw_d = pg.get_text("dict", flags=fitz.TEXT_DEHYPHENATE | fitz.TEXT_PRESERVE_WHITESPACE)
+            p_blocks: list[dict[str, Any]] = []
+            f_sizes: list[float] = []
+            for b in raw_d.get("blocks", []):
+                if b.get("type") != 0:
+                    continue
+                l_texts: list[str] = []
+                m_font = 0.0
+                bold_flag = False
+                for ln in b.get("lines", []):
+                    sp_list = ln.get("spans", [])
+                    l_texts.append("".join(s.get("text", "") for s in sp_list))
+                    for s in sp_list:
+                        sz = float(s.get("size", 0.0))
+                        if sz > 0:
+                            f_sizes.append(sz)
+                            if sz > m_font:
+                                m_font = sz
+                        if int(s.get("flags", 0)) & 16:
+                            bold_flag = True
+                cl = _normalize_text("\n".join(l_texts))
+                if not cl:
+                    continue
+                p_blocks.append({"bbox": tuple(b["bbox"]), "text": cl, "maxFont": m_font, "isBold": bold_flag})
+            med_f = sorted(f_sizes)[len(f_sizes) // 2] if f_sizes else 10.0
+            ord_b, lay_info = _sort_blocks_reading_order(p_blocks, pw_i, ph_i)
+            return {
+                "pageIdx": p_idx,
+                "pw": pw_i,
+                "ph": ph_i,
+                "pageBlocks": p_blocks,
+                "medianFont": med_f,
+                "orderedBlocks": ord_b,
+                "layoutInfo": lay_info,
+            }
+
+        # Pass 1.5: Detect magazine-layout article start boundary (trim previous article's tail before our title!)
+        pre_scanned_pages: dict[int, dict[str, Any]] = {}
+        first_pages_list: list[dict[str, Any]] = []
+        for pi in range(min(3, page_count)):
+            pdata = _extract_sorted_page(pi)
+            pre_scanned_pages[pi] = pdata
+            first_pages_list.append(pdata)
+
+        start_boundary = _detect_article_start_boundary(first_pages_list, expected_title=expected_title)
+        start_page_idx = int(start_boundary.get("pageIdx", 0))
+        start_block_idx = int(start_boundary.get("blockIdx", 0))
+
         paragraphs: list[dict[str, Any]] = []
         figures: list[dict[str, Any]] = []
         skipped_sections: list[dict[str, Any]] = []
@@ -832,11 +1084,23 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
             "removedFigureText": 0,
             "removedHeaderFooter": 0,
             "removedNoiseFragments": 0,
+            "removedAdjacentArticleBlocks": 0,
             "mergedContinuations": 0,
+        }
+        article_boundary_info: dict[str, Any] = {
+            "trimmedBeforeTitleCount": 0,
+            "trimmedAfterArticle": False,
+            "startMethod": start_boundary.get("method", "start-of-doc"),
+            "matchedTitlePage": start_page_idx + 1,
+            "detectedStartTitle": start_boundary.get("title"),
+            "stoppedAtNextArticleTitle": None,
+            "stoppedAtPage": None,
         }
 
         current_section = "Front Matter"
         skip_mode_category: str | None = None
+        seen_end_of_article = False
+        consecutive_ref_entries = 0
         stop_entire_doc = False
         para_counter = 0
 
@@ -850,44 +1114,19 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                 break
             page = doc[page_idx]
             page_num = page_idx + 1
-            pw, ph = page.rect.width, page.rect.height
+            pdata = pre_scanned_pages.pop(page_idx, None) or _extract_sorted_page(page_idx)
+            pw, ph = pdata["pw"], pdata["ph"]
+            page_blocks = pdata["pageBlocks"]
+            stats["rawBlocks"] += len(page_blocks)
 
-            # Extract text blocks with font metadata
-            raw_dict = page.get_text("dict", flags=fitz.TEXT_DEHYPHENATE | fitz.TEXT_PRESERVE_WHITESPACE)
-            page_blocks: list[dict[str, Any]] = []
-            font_sizes: list[float] = []
-
-            for blk in raw_dict.get("blocks", []):
-                if blk.get("type") != 0:
-                    continue
-                lines_text: list[str] = []
-                max_font = 0.0
-                is_bold = False
-                for line in blk.get("lines", []):
-                    spans = line.get("spans", [])
-                    line_str = "".join(s.get("text", "") for s in spans)
-                    for s in spans:
-                        sz = float(s.get("size", 0.0))
-                        if sz > 0:
-                            font_sizes.append(sz)
-                            if sz > max_font:
-                                max_font = sz
-                        flags = int(s.get("flags", 0))
-                        if flags & 16:
-                            is_bold = True
-                    lines_text.append(line_str)
-                cleaned = _normalize_text("\n".join(lines_text))
-                if not cleaned:
-                    continue
-                stats["rawBlocks"] += 1
-                page_blocks.append(
-                    {
-                        "bbox": tuple(blk["bbox"]),
-                        "text": cleaned,
-                        "maxFont": max_font,
-                        "isBold": is_bold,
-                    }
+            # Skip entire pages preceding the target article's start page in a magazine-issue PDF
+            if page_idx < start_page_idx:
+                stats["removedAdjacentArticleBlocks"] += len(pdata["orderedBlocks"])
+                article_boundary_info["trimmedBeforeTitleCount"] += len(pdata["orderedBlocks"])
+                skipped_sections.append(
+                    {"category": "adjacent_article_before", "heading": "标题前的相邻杂志文章整页内容", "page": page_num}
                 )
+                continue
 
             # Stop immediately if Nature Portfolio Reporting Summary appendix starts
             page_joined_preview = " ".join(b["text"] for b in page_blocks[:6])
@@ -896,8 +1135,30 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                 stop_entire_doc = True
                 break
 
-            median_font = sorted(font_sizes)[len(font_sizes) // 2] if font_sizes else 10.0
-            ordered_blocks, page_layout_info = _sort_blocks_reading_order(page_blocks, pw, ph)
+            median_font = pdata["medianFont"]
+            ordered_blocks = pdata["orderedBlocks"]
+            page_layout_info = pdata["layoutInfo"]
+
+            # On the target article's start page, trim any preceding blocks from the previous article
+            if page_idx == start_page_idx and start_block_idx > 0:
+                trimmed_prefix = ordered_blocks[:start_block_idx]
+                ordered_blocks = ordered_blocks[start_block_idx:]
+                non_chrome_trimmed = [
+                    b
+                    for b in trimmed_prefix
+                    if not HEADER_FOOTER_LINE_RE.match(b["text"]) and not MAGAZINE_KICKER_RE.match(b["text"])
+                ]
+                if non_chrome_trimmed:
+                    stats["removedAdjacentArticleBlocks"] += len(non_chrome_trimmed)
+                    article_boundary_info["trimmedBeforeTitleCount"] += len(non_chrome_trimmed)
+                    skipped_sections.append(
+                        {
+                            "category": "adjacent_article_before",
+                            "heading": f"标题前的相邻杂志文章片段（共 {len(non_chrome_trimmed)} 段）",
+                            "page": page_num,
+                        }
+                    )
+
             page_layout_info["page"] = page_num
             page_layout_info["pageWidth"] = round(pw, 1)
             page_layout_info["pageHeight"] = round(ph, 1)
@@ -946,7 +1207,7 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
 
             page_total_chars = sum(len(b["text"]) for b in ordered_blocks)
 
-            for blk in ordered_blocks:
+            for blk_pos, blk in enumerate(ordered_blocks):
                 text = blk["text"]
                 bbox = blk["bbox"]
                 y0, y1 = bbox[1], bbox[3]
@@ -973,14 +1234,51 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                 # 2. Identify figure captions FIRST (never discard captions!)
                 is_caption, fig_label = _is_figure_caption_block(text, blk["isBold"])
 
+                # 2.5 Magazine boundary check AFTER References / end-of-article markers:
+                # If a DIFFERENT adjacent article begins after our References/back-matter (even if skip_refs=False
+                # or before any Extended Data mention in the next article), stop extraction immediately!
+                if seen_end_of_article:
+                    is_next_art, next_reason = _is_next_article_start(
+                        blk,
+                        median_font=median_font,
+                        expected_title_tokens=expected_title_tokens,
+                        expected_title_len=len(expected_title),
+                        is_caption=is_caption,
+                    )
+                    if is_next_art:
+                        rem_blocks = len(ordered_blocks) - blk_pos
+                        stats["removedAdjacentArticleBlocks"] += rem_blocks
+                        article_boundary_info["trimmedAfterArticle"] = True
+                        article_boundary_info["stoppedAtNextArticleTitle"] = text[:120]
+                        article_boundary_info["stoppedAtPage"] = page_num
+                        skipped_sections.append(
+                            {
+                                "category": "adjacent_article_after",
+                                "heading": f"引用后的相邻杂志文章（{next_reason}: {text[:80]}）",
+                                "page": page_num,
+                            }
+                        )
+                        stop_entire_doc = True
+                        break
+
                 # 3. Exclude text sitting inside figure graphic regions (axis ticks, panel letters, legends)
                 if not is_caption and _block_overlaps_figure(bbox, fig_exclusion_zones, fitz):
                     stats["removedFigureText"] += 1
                     continue
 
+                # Track implicit numbered reference list cluster after main body (for journals without "References" heading)
+                if para_counter >= 2 and NUMBERED_REF_ENTRY_RE.match(text):
+                    consecutive_ref_entries += 1
+                    if consecutive_ref_entries >= 2:
+                        seen_end_of_article = True
+                elif not skip_mode_category:
+                    consecutive_ref_entries = 0
+
                 # 4. Check if this block starts a skippable back-matter section
                 skip_cat = _detect_skip_category(text)
                 if skip_cat:
+                    if para_counter >= 2:
+                        seen_end_of_article = True
                     should_skip = (skip_cat == "references" and skip_refs) or (
                         skip_cat != "references" and skip_backmatter
                     )
@@ -991,9 +1289,13 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                     else:
                         skip_mode_category = None
 
-                # Resume after References if Extended Data / Supplementary Figures appear
+                # Resume after References ONLY if same-paper Methods / Extended Data / Supplementary Figures appear
                 if skip_mode_category is not None:
-                    if re.match(r"^\s*(Extended\s+Data|Supplementary\s+(?:Information|Figures?|Methods?))", text, re.I) and len(text) < 100:
+                    if re.match(
+                        r"^\s*(?:(?:Online\s+)?Methods?|STAR\s+Methods?|Extended\s+Data|Supplementary\s+(?:Information|Figures?|Methods?))",
+                        text,
+                        re.I,
+                    ) and len(text) < 100:
                         skip_mode_category = None
                     elif is_caption and fig_label and re.search(r"(?:Extended\s+Data|Supplementary)", fig_label, re.I):
                         skip_mode_category = None
@@ -1012,13 +1314,13 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                 para_counter += 1
                 pid = f"P{para_counter:04d}"
                 font_scale = round(blk["maxFont"] / max(median_font, 1.0), 2)
-                if page_num == 1 and para_counter == 1 and font_scale >= 1.25:
+                if page_idx == start_page_idx and para_counter == 1 and font_scale >= 1.25:
                     block_role = "title"
                 elif is_heading:
                     block_role = "heading-1" if font_scale >= 1.15 else "heading-2"
                 elif is_caption:
                     block_role = "caption"
-                elif page_num == 1 and para_counter <= 3 and blk["isBold"] and len(text) >= 120:
+                elif page_idx == start_page_idx and para_counter <= 3 and blk["isBold"] and len(text) >= 120:
                     block_role = "abstract"
                 else:
                     block_role = "body"
@@ -1179,6 +1481,7 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
             "paragraphCount": len(paragraphs),
             "totalChars": total_chars,
             "layoutProfile": layout_profile,
+            "articleBoundary": article_boundary_info,
             "paragraphs": paragraphs,
             "figures": figures,
             "skippedSections": skipped_sections,
@@ -1186,6 +1489,8 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                 **stats,
                 "layoutType": doc_layout_type,
                 "layoutLabel": doc_layout_label,
+                "trimmedBeforeTitleCount": article_boundary_info["trimmedBeforeTitleCount"],
+                "trimmedAfterArticle": article_boundary_info["trimmedAfterArticle"],
                 "cleanParagraphs": len(paragraphs),
                 "cleanChars": total_chars,
                 "mainFigures": main_fig_count,

@@ -335,6 +335,149 @@ class TestAntigravityBridge(unittest.TestCase):
             self.assertEqual(left_lower["bandIndex"], right_lower["bandIndex"])
             self.assertGreater(left_lower["bandIndex"], mid_full["bandIndex"])
 
+    def test_magazine_issue_trims_previous_and_next_adjacent_articles_but_keeps_same_paper_methods(self):
+        import pymupdf as fitz
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Case A: Magazine PDF where Page 1 top/left has previous article's ending + refs,
+            # our article sits in the middle, and Page 2 right column after our References has the NEXT article!
+            mag_pdf = Path(tmpdir) / "magazine_issue.pdf"
+            doc = fitz.open()
+
+            p1 = doc.new_page(width=595, height=842)
+            # Previous article tail in left column of Page 1 (must be trimmed!)
+            p1.insert_textbox(
+                fitz.Rect(50, 60, 280, 220),
+                "Therefore, volcanic basalt eruptions during the Permian extinction altered ocean alkalinity substantially across shallow basins.",
+                fontsize=10,
+            )
+            p1.insert_textbox(fitz.Rect(50, 235, 280, 260), "References", fontsize=11)
+            p1.insert_textbox(
+                fitz.Rect(50, 265, 280, 340),
+                "29. Smith, J. A. et al. Permian volcanism and carbonate chemistry. Geology 48, 210 (2020).",
+                fontsize=9,
+            )
+            # Our target article starts in the right column of Page 1!
+            p1.insert_textbox(fitz.Rect(315, 60, 545, 82), "REPORTS", fontsize=10)
+            p1.insert_textbox(
+                fitz.Rect(315, 90, 545, 165),
+                "Synaptic Plasticity Driven by Astrocytic Lactate Shuttling",
+                fontsize=15.5,
+            )
+            p1.insert_textbox(
+                fitz.Rect(315, 180, 545, 340),
+                "Astrocytes supply metabolic substrates to active hippocampal synapses during long-term memory formation.",
+                fontsize=10,
+            )
+
+            p2 = doc.new_page(width=595, height=842)
+            # Left column of Page 2: end of our article + our References and Notes
+            p2.insert_textbox(
+                fitz.Rect(50, 60, 280, 210),
+                "Blocking monocarboxylate transporter MCT2 abolished synaptic potentiation in vivo without altering basal firing.",
+                fontsize=10,
+            )
+            p2.insert_textbox(fitz.Rect(50, 230, 280, 255), "References and Notes", fontsize=11)
+            p2.insert_textbox(
+                fitz.Rect(50, 260, 280, 340),
+                "1. Suzuki, A. et al. Astrocyte-neuron lactate transport is required for long-term memory. Cell 144, 810 (2011).",
+                fontsize=9,
+            )
+            # Right column of Page 2: NEXT magazine article starts (even mentions Extended Data — must NOT leak!)
+            p2.insert_textbox(fitz.Rect(315, 60, 545, 82), "LETTERS", fontsize=10)
+            p2.insert_textbox(
+                fitz.Rect(315, 90, 545, 165),
+                "Quantum Coherence in Marine Photosynthetic Antenna Complexes",
+                fontsize=15.5,
+            )
+            p2.insert_textbox(
+                fitz.Rect(315, 180, 545, 320),
+                "Ultrafast two-dimensional spectroscopy reveals vibronic coupling in cryptophyte algae.",
+                fontsize=10,
+            )
+            p2.insert_textbox(
+                fitz.Rect(315, 330, 545, 410),
+                "Extended Data Fig. 1. Next article spectroscopy spectra that must never leak.",
+                fontsize=9.5,
+            )
+            doc.save(str(mag_pdf))
+            doc.close()
+
+            # Test WITH Zotero expectedTitle
+            res_with_title = run_bridge(
+                {
+                    "action": "parse-pdf",
+                    "pdfPath": str(mag_pdf),
+                    "outputDir": str(Path(tmpdir) / "out_a"),
+                    "expectedTitle": "Synaptic Plasticity Driven by Astrocytic Lactate Shuttling",
+                    "extractFigures": False,
+                    "skipReferences": True,
+                }
+            )
+            self.assertTrue(res_with_title["ok"], res_with_title)
+            joined_a = "\n".join(p["text"] for p in res_with_title["paragraphs"])
+            self.assertIn("Synaptic Plasticity Driven by Astrocytic Lactate Shuttling", joined_a)
+            self.assertIn("Astrocytes supply metabolic substrates", joined_a)
+            self.assertIn("Blocking monocarboxylate transporter MCT2", joined_a)
+            self.assertNotIn("Permian extinction", joined_a)
+            self.assertNotIn("Permian volcanism", joined_a)
+            self.assertNotIn("Quantum Coherence", joined_a)
+            self.assertNotIn("cryptophyte algae", joined_a)
+            self.assertNotIn("Next article spectroscopy", joined_a)
+            ab_a = res_with_title["articleBoundary"]
+            self.assertGreater(ab_a["trimmedBeforeTitleCount"], 0)
+            self.assertTrue(ab_a["trimmedAfterArticle"])
+
+            # Test WITHOUT expectedTitle (structural fallback) AND skipReferences=False (still cuts off next article!)
+            res_no_title = run_bridge(
+                {
+                    "action": "parse-pdf",
+                    "pdfPath": str(mag_pdf),
+                    "outputDir": str(Path(tmpdir) / "out_b"),
+                    "extractFigures": False,
+                    "skipReferences": False,
+                }
+            )
+            self.assertTrue(res_no_title["ok"], res_no_title)
+            joined_b = "\n".join(p["text"] for p in res_no_title["paragraphs"])
+            self.assertIn("Synaptic Plasticity Driven by Astrocytic Lactate Shuttling", joined_b)
+            self.assertNotIn("Permian extinction", joined_b)
+            self.assertNotIn("Quantum Coherence", joined_b)
+            self.assertNotIn("cryptophyte algae", joined_b)
+
+            # Case B: Normal Nature paper with Methods & Extended Data AFTER References (must NOT be falsely cut off!)
+            nat_pdf = Path(tmpdir) / "nature_post_ref_methods.pdf"
+            doc_n = fitz.open()
+            np1 = doc_n.new_page(width=595, height=842)
+            np1.insert_textbox(fitz.Rect(60, 50, 530, 100), "Mitochondrial Stress Signaling Pathway", fontsize=16)
+            np1.insert_textbox(fitz.Rect(60, 120, 530, 210), "We discovered that OMA1 cleaves DELE1 to activate HRI kinase during stress.", fontsize=10.5)
+            np1.insert_textbox(fitz.Rect(60, 230, 530, 320), "Genetic knockout of DELE1 completely rescued stress sensitivity in cells.", fontsize=10.5)
+            np1.insert_textbox(fitz.Rect(60, 340, 530, 370), "References", fontsize=12)
+            np1.insert_textbox(fitz.Rect(60, 380, 530, 440), "1. Harding, H. P. et al. Integrated stress response regulation. Mol Cell 2003.", fontsize=9)
+            np1.insert_textbox(fitz.Rect(60, 470, 530, 500), "Methods", fontsize=14)
+            np1.insert_textbox(fitz.Rect(60, 510, 530, 590), "Cell culture and CRISPR screens were performed in HAP1 haploid cells as described.", fontsize=10)
+            np1.insert_textbox(fitz.Rect(60, 610, 530, 690), "Extended Data Fig. 1 | Validation of DELE1 knockout clones by immunoblotting.", fontsize=9.5)
+            doc_n.save(str(nat_pdf))
+            doc_n.close()
+
+            res_nat = run_bridge(
+                {
+                    "action": "parse-pdf",
+                    "pdfPath": str(nat_pdf),
+                    "outputDir": str(Path(tmpdir) / "out_n"),
+                    "expectedTitle": "Mitochondrial Stress Signaling Pathway",
+                    "extractFigures": False,
+                    "skipReferences": True,
+                }
+            )
+            self.assertTrue(res_nat["ok"], res_nat)
+            joined_n = "\n".join(p["text"] for p in res_nat["paragraphs"])
+            self.assertIn("OMA1 cleaves DELE1", joined_n)
+            self.assertNotIn("Harding, H. P.", joined_n)
+            self.assertIn("Cell culture and CRISPR screens", joined_n)
+            self.assertIn("Validation of DELE1 knockout clones", joined_n)
+            self.assertFalse(res_nat["articleBoundary"]["trimmedAfterArticle"])
+
 
 if __name__ == "__main__":
     unittest.main()

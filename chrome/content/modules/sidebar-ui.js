@@ -420,8 +420,13 @@
       const ext = uiState.pendingExtraction.extracted;
       const rep = ext.parsed.extractionReport || {};
       const lp = ext.parsed.layoutProfile || {};
+      const ab = ext.parsed.articleBoundary || {};
       const layoutLabel = lp.layoutLabel || rep.layoutLabel || "单栏排版";
       const batches = NS.Translator.buildHolisticBatches(ext.parsed.paragraphs, Number(settings.maxChunkChars || 95000));
+      const boundaryNotes = [];
+      if (ab.trimmedBeforeTitleCount > 0) boundaryNotes.push(`标题前相邻文章 ${ab.trimmedBeforeTitleCount} 段`);
+      if (ab.trimmedAfterArticle) boundaryNotes.push(`引用后相邻文章（第 ${ab.stoppedAtPage || "?"} 页截断）`);
+      const boundaryLine = boundaryNotes.length > 0 ? `\n• 杂志排版边界隔离：已剔除 ${boundaryNotes.join("、")}` : "";
 
       const reviewCard = el(doc, "div", { className: "ag-summary-card" });
       reviewCard.appendChild(el(doc, "h4", {}, "译前排版识别与文段清洗检查（确认无误后再调用 AI）"));
@@ -432,7 +437,7 @@
           { className: "ag-pre-wrap", style: "font-size:11.5px;margin-bottom:8px;" },
           `• 自动识别原文排版：${layoutLabel}（译文附件将按原版页码、分栏与图表原位镜像输出）\n` +
             `• 保留纯净段落：${ext.parsed.paragraphs.length} 段（约 ${ext.parsed.totalChars} 字符）\n` +
-            `• 已自动剔除：图内文字 ${rep.removedFigureText || 0} 处 · 页眉/脚注 ${rep.removedHeaderFooter || 0} 处 · 噪点 ${rep.removedNoiseFragments || 0} 处\n` +
+            `• 已自动剔除：图内文字 ${rep.removedFigureText || 0} 处 · 页眉/脚注 ${rep.removedHeaderFooter || 0} 处 · 噪点 ${rep.removedNoiseFragments || 0} 处${boundaryLine}\n` +
             `• 自动合并跨栏断段：${rep.mergedContinuations || 0} 处\n` +
             `• 识别论文插图：主图 ${rep.mainFigures || 0} 张 · 附图 ${rep.extendedFigures || 0} 张（保持原文原始位置）\n` +
             `• 预计翻译批次数：${batches.length} 批${batches.length === 1 ? "（整篇一次性翻译，不拆分）" : ""}`
@@ -622,6 +627,10 @@
     panel.appendChild(legend);
 
     if (alignment.layoutProfile && alignment.layoutProfile.layoutLabel) {
+      const ab = alignment.articleBoundary || {};
+      const trimTags = [];
+      if (ab.trimmedBeforeTitleCount > 0) trimTags.push(`已剔除标题前他文 ${ab.trimmedBeforeTitleCount} 段`);
+      if (ab.trimmedAfterArticle) trimTags.push("已截断引用后他文");
       panel.appendChild(
         el(
           doc,
@@ -630,7 +639,9 @@
             className: "ag-status",
             style: "background:rgba(37,99,235,0.08);border-color:rgba(37,99,235,0.28);color:var(--ag-accent,#1d4ed8);",
           },
-          `原版排版识别：${alignment.layoutProfile.layoutLabel}${alignment.preserveOriginalLayout !== false ? "（译文附件已保持原版排版）" : "（单栏流式）"}`
+          `原版排版识别：${alignment.layoutProfile.layoutLabel}${alignment.preserveOriginalLayout !== false ? "（译文已保持原版排版）" : "（单栏流式）"}${
+            trimTags.length > 0 ? " · " + trimTags.join(" / ") : ""
+          }`
         )
       );
     }
