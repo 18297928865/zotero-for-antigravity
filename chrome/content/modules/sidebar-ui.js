@@ -500,7 +500,17 @@
         const row = el(doc, "div", { className: "ag-trans-item" });
         const head = el(doc, "div", { className: "ag-trans-meta", style: "margin-top:0;justify-content:space-between;" });
         const badge = p.isHeading ? "标题" : p.isCaption ? `图注 ${p.figureLabel || ""}` : "正文";
-        const colLabel = p.column === "left" ? "左栏" : p.column === "right" ? "右栏" : "通栏";
+        const colMap = {
+          left: "左栏",
+          right: "右栏",
+          "col-1": "第1栏",
+          "col-2": "第2栏",
+          "col-3": "第3栏",
+          "col-1-2": "1+2跨栏",
+          "col-2-3": "2+3跨栏",
+          full: "通栏",
+        };
+        const colLabel = colMap[p.column] || "通栏";
         head.appendChild(el(doc, "span", {}, `${p.id} · p.${p.page} · ${colLabel} · ${badge}`));
         head.appendChild(
           el(

@@ -478,6 +478,106 @@ class TestAntigravityBridge(unittest.TestCase):
             self.assertIn("Validation of DELE1 knockout clones", joined_n)
             self.assertFalse(res_nat["articleBoundary"]["trimmedAfterArticle"])
 
+    def test_three_column_science_layout_and_four_l_wrapped_cutout_figures(self):
+        """Verify 3-column layout recognition, horizontal-gap top-half previous article trimming,
+        and accurate extraction of all 4 figures including side-by-side / L-wrapped / cutout captions."""
+        import pymupdf as fitz
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_path = Path(tmpdir) / "science_3col_4figs.pdf"
+            doc = fitz.open()
+
+            # Page 1: Top half = previous article in 3 columns; horizontal gap; Bottom half = our 3-col paper
+            p1 = doc.new_page(width=594, height=756)
+            p1.insert_textbox(fitz.Rect(36, 40, 202, 360), "Previous article left column prose about volcanic rocks.", fontsize=9)
+            p1.insert_textbox(fitz.Rect(214, 40, 380, 360), "References and Notes 1. Old Author, Geology 2010.", fontsize=8)
+            p1.insert_textbox(fitz.Rect(392, 40, 558, 360), "Acknowledgments: Previous group funding statement.", fontsize=8)
+
+            # Bottom half: our article (col-1-2 title + col-1/col-2/col-3 prose)
+            p1.insert_textbox(fitz.Rect(36, 446, 380, 515), "Mitochondrial Import Efficiency Regulates UPRmt", fontsize=19)
+            p1.insert_textbox(fitz.Rect(36, 540, 202, 700), "Column one prose introducing mitochondrial import.", fontsize=9)
+            p1.insert_textbox(fitz.Rect(214, 540, 380, 700), "Column two prose explaining cytosolic accumulation.", fontsize=9)
+            p1.insert_textbox(fitz.Rect(392, 446, 558, 700), "Column three prose describing nuclear trafficking.", fontsize=9)
+
+            # Page 2: Two side-by-side / L-wrapped figures (Fig. 1 top, Fig. 2 bottom)
+            p2 = doc.new_page(width=594, height=756)
+            sh1 = p2.new_shape()
+            sh1.draw_rect(fitz.Rect(160, 40, 555, 340))
+            for k in range(5):
+                sh1.draw_line((180 + k * 60, 300), (180 + k * 60, 100))
+            sh1.finish(color=(0.1, 0.2, 0.7), width=2)
+            sh1.commit()
+            p2.insert_textbox(fitz.Rect(36, 40, 148, 360), "Fig. 1. In the absence of stress, ATFS-1 is imported into mitochondria.", fontsize=9)
+
+            sh2 = p2.new_shape()
+            sh2.draw_rect(fitz.Rect(230, 410, 555, 710))
+            for k in range(5):
+                sh2.draw_line((250 + k * 55, 680), (250 + k * 55, 450))
+            sh2.finish(color=(0.2, 0.6, 0.2), width=2)
+            sh2.commit()
+            p2.insert_textbox(fitz.Rect(36, 410, 215, 640), "Fig. 2. During mitochondrial stress, unprocessed ATFS-1 accumulates in nuclei.", fontsize=9)
+
+            # Page 3: 3-column prose + Fig. 3 (col-1-2 graphic with cutout 2-block caption!)
+            p3 = doc.new_page(width=594, height=756)
+            p3.insert_textbox(fitz.Rect(36, 75, 202, 310), "We hypothesized that ATFS-1 was degraded by the mitochondrial matrix Lon protease during normal growth.", fontsize=9)
+            p3.insert_textbox(fitz.Rect(214, 75, 380, 310), "Mitochondrial toxins such as paraquat activated the UPRmt and impaired import efficiency across the membrane.", fontsize=9)
+            p3.insert_textbox(fitz.Rect(392, 75, 558, 700), "We next considered how HAF-1 attenuated mitochondrial protein import during stress conditions in wild-type worms.", fontsize=9)
+            sh3 = p3.new_shape()
+            sh3.draw_rect(fitz.Rect(36, 340, 380, 650))
+            for k in range(5):
+                sh3.draw_line((60 + k * 60, 620), (60 + k * 60, 380))
+            sh3.finish(color=(0.7, 0.2, 0.2), width=2)
+            sh3.commit()
+            p3.insert_textbox(fitz.Rect(36, 585, 195, 610), "Fig. 3. HAF-1 modulates UPRmt", fontsize=9)
+            p3.insert_textbox(fitz.Rect(36, 612, 380, 710), "signaling by slowing mitochondrial import of ATFS-1 in vivo.", fontsize=9)
+
+            # Page 4: 3-column prose + Fig. 4 + inline References and Notes in col 3
+            p4 = doc.new_page(width=594, height=756)
+            p4.insert_textbox(fitz.Rect(36, 75, 202, 280), "Preventing ATFS-1 import into mitochondria was sufficient to trigger nuclear accumulation and gene induction.", fontsize=9)
+            p4.insert_textbox(fitz.Rect(214, 75, 380, 280), "Included in the ATFS-1 transcriptional program were many genes with roles in protecting mitochondrial function.", fontsize=9)
+            p4.insert_textbox(fitz.Rect(392, 75, 558, 300), "The presence of a NLS and a MTS in a single transcriptional activator allows cells to monitor import efficiency.", fontsize=9)
+            p4.insert_textbox(fitz.Rect(392, 325, 558, 520), "References and Notes 1. A. Chacinska et al., Cell 138, 628 (2009).", fontsize=8)
+            p4.insert_textbox(fitz.Rect(392, 535, 558, 620), "Acknowledgments: Supported by research grants.", fontsize=8)
+            sh4 = p4.new_shape()
+            sh4.draw_rect(fitz.Rect(36, 315, 380, 635))
+            for k in range(5):
+                sh4.draw_line((60 + k * 60, 600), (60 + k * 60, 350))
+            sh4.finish(color=(0.5, 0.2, 0.7), width=2)
+            sh4.commit()
+            p4.insert_textbox(fitz.Rect(36, 648, 380, 715), "Fig. 4. ATFS-1 mediates a broad and protective transcriptional program.", fontsize=9)
+
+            # Page 5: Science reprint cover/back boilerplate (must be skipped!)
+            p5 = doc.new_page(width=594, height=756)
+            p5.insert_textbox(fitz.Rect(65, 120, 520, 200), "View the article online https://www.science.org/doi/10.1126/science.1223560", fontsize=9)
+            p5.insert_textbox(fitz.Rect(65, 650, 520, 700), "Science (ISSN 1095-9203) is published by the American Association for the Advancement of Science.", fontsize=8)
+
+            doc.save(str(pdf_path))
+            doc.close()
+
+            res = run_bridge(
+                {
+                    "action": "parse-pdf",
+                    "pdfPath": str(pdf_path),
+                    "outputDir": str(Path(tmpdir) / "out_s"),
+                    "expectedTitle": "Mitochondrial Import Efficiency Regulates UPRmt",
+                    "extractFigures": True,
+                    "skipReferences": True,
+                    "skipBackmatter": True,
+                }
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["layoutProfile"]["threeColumnPages"], 3)
+            self.assertIn("三栏", res["layoutProfile"]["layoutLabel"])
+            fig_labels = [f["label"] for f in res["figures"]]
+            self.assertEqual(fig_labels, ["Fig. 1", "Fig. 2", "Fig. 3", "Fig. 4"])
+            joined = "\n".join(p["text"] for p in res["paragraphs"])
+            self.assertNotIn("volcanic rocks", joined)
+            self.assertNotIn("Previous group funding", joined)
+            self.assertNotIn("Chacinska", joined)
+            self.assertNotIn("American Association", joined)
+            # Verify Fig. 3's split 2-block caption was stitched intact
+            self.assertIn("HAF-1 modulates UPRmt signaling by slowing mitochondrial import", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

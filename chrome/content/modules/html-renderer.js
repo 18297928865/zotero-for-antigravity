@@ -184,18 +184,25 @@
 
     const paragraphs = docData.paragraphs || [];
     const byPage = new Map();
+    const THREE_COLS = new Set(["col-1", "col-2", "col-3", "col-1-2", "col-2-3"]);
     for (const p of paragraphs) {
       const pg = Number(p.page) || 1;
-      if (!byPage.has(pg)) byPage.set(pg, { leftOrRight: false });
-      if (p.column === "left" || p.column === "right") {
-        byPage.get(pg).leftOrRight = true;
+      if (!byPage.has(pg)) byPage.set(pg, { colCount: 1 });
+      if (THREE_COLS.has(p.column)) {
+        byPage.get(pg).colCount = 3;
+      } else if ((p.column === "left" || p.column === "right") && byPage.get(pg).colCount < 2) {
+        byPage.get(pg).colCount = 2;
       }
     }
     const pageLayouts = [];
+    let threeCol = 0;
     let twoCol = 0;
     let oneCol = 0;
     for (const [pg, info] of Array.from(byPage.entries()).sort((a, b) => a[0] - b[0])) {
-      if (info.leftOrRight) {
+      if (info.colCount === 3) {
+        threeCol++;
+        pageLayouts.push({ page: pg, columnCount: 3, layoutType: "three-column" });
+      } else if (info.colCount === 2) {
         twoCol++;
         pageLayouts.push({ page: pg, columnCount: 2, layoutType: "two-column" });
       } else {
@@ -203,26 +210,73 @@
         pageLayouts.push({ page: pg, columnCount: 1, layoutType: "single-column" });
       }
     }
+    const parts = [];
+    if (threeCol) parts.push(`三栏 ${threeCol} 页`);
+    if (twoCol) parts.push(`双栏 ${twoCol} 页`);
+    if (oneCol) parts.push(`单栏 ${oneCol} 页`);
     let layoutType = "single-column";
     let layoutLabel = "单栏排版";
-    if (twoCol > 0 && oneCol === 0) {
+    if (threeCol > 0 && twoCol === 0 && oneCol === 0) {
+      layoutType = "three-column";
+      layoutLabel = "三栏排版";
+    } else if (threeCol > 0 && threeCol >= twoCol && threeCol >= oneCol) {
+      layoutType = "three-column-mixed";
+      layoutLabel = `三栏为主混合排版（${parts.join(" / ")}）`;
+    } else if (twoCol > 0 && oneCol === 0 && threeCol === 0) {
       layoutType = "two-column";
       layoutLabel = "双栏排版";
     } else if (twoCol > 0 && twoCol >= oneCol) {
       layoutType = "two-column-mixed";
-      layoutLabel = `双栏为主混合排版（双栏 ${twoCol} 页 / 单栏 ${oneCol} 页）`;
-    } else if (twoCol > 0) {
+      layoutLabel = `双栏为主混合排版（${parts.join(" / ")}）`;
+    } else if (twoCol > 0 || threeCol > 0) {
       layoutType = "single-column-mixed";
-      layoutLabel = `单栏为主混合排版（单栏 ${oneCol} 页 / 双栏 ${twoCol} 页）`;
+      layoutLabel = `单栏为主混合排版（${parts.join(" / ")}）`;
     }
     return {
       layoutType,
       layoutLabel,
       pageCount: pageLayouts.length || 1,
+      threeColumnPages: threeCol,
       twoColumnPages: twoCol,
       singleColumnPages: oneCol,
       pageLayouts,
     };
+  }
+
+  /**
+   * Render sub-bands inside a 2-column sub-area of a 3-column magazine page (e.g., Science col-1 + col-2 + col-1-2).
+   */
+  function renderTwoTrackSubArea(subItems, colA, colB, spanKey) {
+    const bySub = new Map();
+    const subOrder = [];
+    for (const item of subItems) {
+      const sb = Number.isFinite(Number(item.subBand)) ? Number(item.subBand) : 0;
+      if (!bySub.has(sb)) {
+        bySub.set(sb, { span: [], a: [], b: [] });
+        subOrder.push(sb);
+      }
+      const bucket = bySub.get(sb);
+      if (item.col === spanKey) bucket.span.push(item.html);
+      else if (item.col === colA) bucket.a.push(item.html);
+      else bucket.b.push(item.html);
+    }
+    subOrder.sort((x, y) => x - y);
+    const out = [];
+    for (const sb of subOrder) {
+      const b = bySub.get(sb);
+      if (b.a.length > 0 || b.b.length > 0) {
+        out.push(
+          `<div class="ag-sub-2col">` +
+            `<div class="ag-col ag-col-${colA}">${b.a.join("\n")}</div>` +
+            `<div class="ag-col ag-col-${colB}">${b.b.join("\n")}</div>` +
+            `</div>`
+        );
+      }
+      if (b.span.length > 0) {
+        out.push(`<div class="ag-sub-full">${b.span.join("\n")}</div>`);
+      }
+    }
+    return out.join("\n");
   }
 
   /**
@@ -279,23 +333,46 @@
     const sortedPages = Array.from(pageSet).sort((a, b) => a - b);
     const pageSheets = [];
 
+    const THREE_COL_NAMES = new Set(["col-1", "col-2", "col-3", "col-1-2", "col-2-3"]);
+
     for (const pg of sortedPages) {
       const pageEntries = parasByPage.get(pg) || [];
       const pageStandaloneFigs = standaloneFigsByPage.get(pg) || [];
       const pl = pageLayoutByNum.get(pg);
+      const hasThreeColEntries = pageEntries.some((e) => THREE_COL_NAMES.has(e.p.column));
       const hasTwoColEntries = pageEntries.some((e) => e.p.column === "left" || e.p.column === "right");
-      const isTwoColPage = (pl && Number(pl.columnCount) >= 2) || hasTwoColEntries;
-      const pageModeLabel = isTwoColPage ? "双栏原版" : "单栏原版";
+      const pageColCount =
+        (pl && Number(pl.columnCount)) || (hasThreeColEntries ? 3 : hasTwoColEntries ? 2 : 1);
+      const pageModeLabel = pageColCount === 3 ? "三栏原版" : pageColCount === 2 ? "双栏原版" : "单栏原版";
+      const pageModeClass = pageColCount === 3 ? "ag-page-3col" : pageColCount === 2 ? "ag-page-2col" : "ag-page-1col";
 
       // Group entries into ordered horizontal bands using bandIndex
       const bandMap = new Map();
       const bandOrder = [];
       const ensureBand = (bIdx) => {
         if (!bandMap.has(bIdx)) {
-          bandMap.set(bIdx, { fullTop: [], full: [], left: [], right: [] });
+          bandMap.set(bIdx, {
+            fullTop: [],
+            full: [],
+            left: [],
+            right: [],
+            threeItems: [], // [{ col, subBand, html }]
+          });
           bandOrder.push(bIdx);
         }
         return bandMap.get(bIdx);
+      };
+
+      const pushToBand = (band, col, subBand, html) => {
+        if (THREE_COL_NAMES.has(col)) {
+          band.threeItems.push({ col, subBand: Number.isFinite(Number(subBand)) ? Number(subBand) : 0, html });
+        } else if (col === "left") {
+          band.left.push(html);
+        } else if (col === "right") {
+          band.right.push(html);
+        } else {
+          band.full.push(html);
+        }
       };
 
       for (const fig of pageStandaloneFigs) {
@@ -303,17 +380,17 @@
         const band = ensureBand(bIdx);
         const col = fig.column || "full";
         const plateHtml = renderFigurePlate(fig, figureAnchorMap);
-        if (col === "left") band.left.push(plateHtml);
-        else if (col === "right") band.right.push(plateHtml);
-        else band.fullTop.push(plateHtml);
+        if (col === "full") band.fullTop.push(plateHtml);
+        else pushToBand(band, col, fig.subBandIndex || 0, plateHtml);
       }
 
       for (const entry of pageEntries) {
         const { p, idx } = entry;
         const pid = p.id || `P${String(idx + 1).padStart(4, "0")}`;
         const bIdx = Number.isFinite(Number(p.bandIndex)) ? Number(p.bandIndex) : 0;
+        const subIdx = Number.isFinite(Number(p.subBandIndex)) ? Number(p.subBandIndex) : 0;
         const band = ensureBand(bIdx);
-        const col = p.column === "left" || p.column === "right" ? p.column : "full";
+        const col = THREE_COL_NAMES.has(p.column) || p.column === "left" || p.column === "right" ? p.column : "full";
 
         // Place figures anchored to this paragraph right in their exact original column/band
         const attachedFigs = figsBeforeCaptionPid.get(pid) || [];
@@ -321,21 +398,14 @@
           const plateHtml = renderFigurePlate(fig, figureAnchorMap);
           const figCol = fig.column || col;
           if (figCol === "full" && col !== "full") {
-            // Wide figure spanning across columns renders full-width above this band's 2-column grid
             band.fullTop.push(plateHtml);
-          } else if (col === "left") {
-            band.left.push(plateHtml);
-          } else if (col === "right") {
-            band.right.push(plateHtml);
           } else {
-            band.full.push(plateHtml);
+            pushToBand(band, THREE_COL_NAMES.has(figCol) ? figCol : col, subIdx, plateHtml);
           }
         }
 
         const paraHtml = renderParagraphNode(p, idx, figureAnchorMap, tocItems);
-        if (col === "left") band.left.push(paraHtml);
-        else if (col === "right") band.right.push(paraHtml);
-        else band.full.push(paraHtml);
+        pushToBand(band, col, subIdx, paraHtml);
       }
 
       bandOrder.sort((a, b) => a - b);
@@ -344,6 +414,40 @@
         const band = bandMap.get(bIdx);
         if (band.fullTop.length > 0) {
           bandHtmlChunks.push(`<div class="ag-band ag-band-full" data-band="${bIdx}">${band.fullTop.join("\n")}</div>`);
+        }
+        if (band.threeItems.length > 0) {
+          const has12 = band.threeItems.some((it) => it.col === "col-1-2");
+          const has23 = band.threeItems.some((it) => it.col === "col-2-3");
+          if (has12 && !has23) {
+            const left12 = band.threeItems.filter((it) => it.col === "col-1" || it.col === "col-2" || it.col === "col-1-2");
+            const right3 = band.threeItems.filter((it) => it.col === "col-3").map((it) => it.html);
+            bandHtmlChunks.push(
+              `<div class="ag-band ag-band-3col-12" data-band="${bIdx}">` +
+                `<div class="ag-col-span12">${renderTwoTrackSubArea(left12, "col-1", "col-2", "col-1-2")}</div>` +
+                `<div class="ag-col ag-col-3">${right3.join("\n")}</div>` +
+                `</div>`
+            );
+          } else if (has23 && !has12) {
+            const left1 = band.threeItems.filter((it) => it.col === "col-1").map((it) => it.html);
+            const right23 = band.threeItems.filter((it) => it.col === "col-2" || it.col === "col-3" || it.col === "col-2-3");
+            bandHtmlChunks.push(
+              `<div class="ag-band ag-band-3col-23" data-band="${bIdx}">` +
+                `<div class="ag-col ag-col-1">${left1.join("\n")}</div>` +
+                `<div class="ag-col-span23">${renderTwoTrackSubArea(right23, "col-2", "col-3", "col-2-3")}</div>` +
+                `</div>`
+            );
+          } else {
+            const c1 = band.threeItems.filter((it) => it.col === "col-1").map((it) => it.html);
+            const c2 = band.threeItems.filter((it) => it.col === "col-2").map((it) => it.html);
+            const c3 = band.threeItems.filter((it) => it.col === "col-3").map((it) => it.html);
+            bandHtmlChunks.push(
+              `<div class="ag-band ag-band-3col" data-band="${bIdx}">` +
+                `<div class="ag-col ag-col-1">${c1.join("\n")}</div>` +
+                `<div class="ag-col ag-col-2">${c2.join("\n")}</div>` +
+                `<div class="ag-col ag-col-3">${c3.join("\n")}</div>` +
+                `</div>`
+            );
+          }
         }
         if (band.left.length > 0 || band.right.length > 0) {
           bandHtmlChunks.push(
@@ -359,7 +463,7 @@
       }
 
       pageSheets.push(
-        `<section class="ag-page-sheet ${isTwoColPage ? "ag-page-2col" : "ag-page-1col"}" id="page-${pg}" data-page="${pg}">` +
+        `<section class="ag-page-sheet ${pageModeClass}" id="page-${pg}" data-page="${pg}">` +
           `<div class="ag-page-bar"><span>第 ${pg} 页</span><span class="ag-page-layout-tag">${pageModeLabel}</span></div>` +
           `<div class="ag-page-content">${bandHtmlChunks.join("\n")}</div>` +
           `</section>`
@@ -589,7 +693,7 @@
     .ag-layout {
       display: grid;
       grid-template-columns: 232px minmax(0, 1fr);
-      max-width: 1320px;
+      max-width: 1420px;
       margin: 0 auto;
       gap: 22px;
       padding: 20px;
@@ -717,15 +821,45 @@
       gap: 24px;
       align-items: start;
     }
-    .ag-band-2col .ag-col {
-      min-width: 0;
+    .ag-band-3col {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+      align-items: start;
     }
-    .ag-band-2col .ag-para {
+    .ag-band-3col-12 {
+      display: grid;
+      grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+      gap: 18px;
+      align-items: start;
+    }
+    .ag-band-3col-23 {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+      gap: 18px;
+      align-items: start;
+    }
+    .ag-sub-2col {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 18px;
+      align-items: start;
+      margin-bottom: 10px;
+    }
+    .ag-sub-full { margin-bottom: 10px; min-width: 0; }
+    .ag-col-span12, .ag-col-span23, .ag-col { min-width: 0; }
+    .ag-band-2col .ag-para,
+    .ag-band-3col .ag-para,
+    .ag-band-3col-12 .ag-para,
+    .ag-band-3col-23 .ag-para {
       text-align: justify;
-      font-size: 14.5px;
-      line-height: 1.72;
-      margin-bottom: 12px;
-      padding: 5px 8px;
+      font-size: 14px;
+      line-height: 1.7;
+      margin-bottom: 11px;
+      padding: 5px 7px;
+    }
+    @media (max-width: 920px) {
+      .ag-band-3col, .ag-band-3col-12, .ag-band-3col-23, .ag-sub-2col { grid-template-columns: 1fr; gap: 10px; }
     }
     @media (max-width: 780px) {
       .ag-band-2col { grid-template-columns: 1fr; gap: 10px; }
@@ -745,10 +879,17 @@
       margin-bottom: 10px;
       border-bottom: 1px dashed var(--border);
     }
-    body.ag-flow-mode .ag-band-2col {
+    body.ag-flow-mode .ag-band-2col,
+    body.ag-flow-mode .ag-band-3col,
+    body.ag-flow-mode .ag-band-3col-12,
+    body.ag-flow-mode .ag-band-3col-23,
+    body.ag-flow-mode .ag-sub-2col {
       display: block;
     }
-    body.ag-flow-mode .ag-band-2col .ag-para {
+    body.ag-flow-mode .ag-band-2col .ag-para,
+    body.ag-flow-mode .ag-band-3col .ag-para,
+    body.ag-flow-mode .ag-band-3col-12 .ag-para,
+    body.ag-flow-mode .ag-band-3col-23 .ag-para {
       text-align: left;
       font-size: 16px;
       line-height: 1.8;

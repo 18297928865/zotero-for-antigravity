@@ -621,6 +621,9 @@ def _join_texts(prev_text: str, cur_text: str) -> str:
     c = cur_text.lstrip()
     if p.endswith("-") and len(p) >= 2 and p[-2].isalpha():
         return p[:-1] + c
+    # Rejoin magazine drop-cap letter attached to end of preceding abstract block (e.g. "...response. M" + "itochondria")
+    if len(p) >= 3 and p[-1].isupper() and p[-2] == " " and c and c[0].islower():
+        return p + c
     return p + " " + c
 
 
@@ -657,8 +660,8 @@ def _merge_broken_paragraphs(paragraphs: list[dict[str, Any]]) -> tuple[list[dic
                     cur_cont = _starts_like_continuation(p["text"], prev_para["text"])
                     # Merge if:
                     # 1. Previous paragraph clearly ended mid-sentence (even if continuation starts with uppercase acronym like UPR/CHOP/Fig.!)
-                    # 2. Or current paragraph clearly starts mid-sentence (lowercase / stray closing paren)
-                    if prev_incomplete or (captions_between == 0 and cur_cont):
+                    # 2. Or current paragraph clearly starts mid-sentence (lowercase / stray closing paren), even across an intervening figure plate page!
+                    if prev_incomplete or cur_cont:
                         prev_para["text"] = _join_texts(prev_para["text"], p["text"])
                         merge_count += 1
                         continue
@@ -671,14 +674,106 @@ def _merge_broken_paragraphs(paragraphs: list[dict[str, Any]]) -> tuple[list[dic
     return (merged, merge_count)
 
 
+INLINE_SKIP_SECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("references", re.compile(r"^\s*(?:\d+\.?\s+)?(?:references(?:\s+and\s+notes)?|bibliography|literature\s+cited|works\s+cited)\s+(?:1\.|\[1\])\s+", re.I)),
+    ("acknowledgments", re.compile(r"^\s*(?:acknowledg?ments?)\s*[:.]\s+\S+", re.I)),
+    ("author_contributions", re.compile(r"^\s*(?:author\s+contributions?)\s*[:.]\s+\S+", re.I)),
+    ("funding", re.compile(r"^\s*(?:funding|financial\s+support|grant\s+support)\s*[:.]\s+\S+", re.I)),
+    ("competing_interests", re.compile(r"^\s*(?:competing\s+interests?|conflicts?\s+of\s+interest|declaration\s+of\s+(?:competing\s+)?interests?)\s*[:.]\s+\S+", re.I)),
+    ("additional_info", re.compile(r"^\s*supplementary\s+materials?\s+(?:www\.|https?://)", re.I)),
+]
+
+
 def _detect_skip_category(heading_text: str) -> str | None:
     clean = heading_text.strip()
-    if len(clean) > 120:
+    if not clean:
         return None
-    for cat, pat in SKIP_SECTION_PATTERNS:
+    if len(clean) <= 120:
+        for cat, pat in SKIP_SECTION_PATTERNS:
+            if pat.match(clean):
+                return cat
+    for cat, pat in INLINE_SKIP_SECTION_PATTERNS:
         if pat.match(clean):
             return cat
     return None
+
+
+def _find_three_column_gutters(
+    blocks: list[dict[str, Any]],
+    page_width: float,
+    page_height: float,
+) -> tuple[bool, tuple[float, float]]:
+    """Detect a 3-column academic magazine layout (e.g., Science, PNAS, Cell Reviews).
+
+    Sweeps two vertical whitespace gutters g1 in [28%, 40%] and g2 in [60%, 72%] of page width,
+    verifying genuine body text in all three columns with side-by-side vertical overlap.
+    """
+    if not blocks or page_width <= 0:
+        return (False, (page_width / 3.0, page_width * 2.0 / 3.0))
+
+    narrow3 = [
+        b
+        for b in blocks
+        if (b["bbox"][2] - b["bbox"][0]) < page_width * 0.38
+        and b["bbox"][3] > page_height * 0.06
+        and b["bbox"][1] < page_height * 0.94
+        and len(b["text"]) >= 12
+    ]
+    if len(narrow3) < 3:
+        return (False, (page_width / 3.0, page_width * 2.0 / 3.0))
+
+    tol = page_width * 0.02
+    best_gutters = (page_width / 3.0, page_width * 2.0 / 3.0)
+    best_score = -1.0
+    best_valid = False
+
+    def _span_overlap(bs_a: list[dict[str, Any]], bs_b: list[dict[str, Any]]) -> float:
+        a0, a1 = min(b["bbox"][1] for b in bs_a), max(b["bbox"][3] for b in bs_a)
+        b0, b1 = min(b["bbox"][1] for b in bs_b), max(b["bbox"][3] for b in bs_b)
+        return max(0.0, min(a1, b1) - max(a0, b0))
+
+    for p1 in range(29, 41, 2):
+        g1 = page_width * (p1 / 100.0)
+        for p2 in range(60, 72, 2):
+            if p2 - p1 < 24:
+                continue
+            g2 = page_width * (p2 / 100.0)
+            c1 = [b for b in narrow3 if b["bbox"][2] <= g1 + tol]
+            c2 = [b for b in narrow3 if b["bbox"][0] >= g1 - tol and b["bbox"][2] <= g2 + tol]
+            c3 = [b for b in narrow3 if b["bbox"][0] >= g2 - tol]
+            if not c1 or not c2 or not c3:
+                continue
+
+            ov12 = _span_overlap(c1, c2)
+            ov23 = _span_overlap(c2, c3)
+            ov13 = _span_overlap(c1, c3)
+            # Require real vertical overlap across at least 2 column pairs
+            pairs_overlapping = sum(1 for ov in (ov12, ov23, ov13) if ov >= 15.0)
+            if pairs_overlapping < 2:
+                continue
+
+            crossings = sum(
+                1
+                for b in narrow3
+                if (b["bbox"][0] < g1 - tol and b["bbox"][2] > g1 + tol)
+                or (b["bbox"][0] < g2 - tol and b["bbox"][2] > g2 + tol)
+            )
+            if crossings > max(1, len(narrow3) // 4):
+                continue
+
+            sym_bonus = 1.0 - (abs(p1 - 35) + abs(p2 - 65)) / 40.0
+            score = (
+                (ov12 + ov23 + ov13) * 0.5
+                + (len(c1) + len(c2) + len(c3)) * 28.0
+                - crossings * 90.0
+                + sym_bonus * 30.0
+            )
+            if score > best_score:
+                best_score = score
+                best_gutters = (g1, g2)
+                best_valid = True
+
+    return (best_valid, best_gutters)
 
 
 def _find_two_column_gutter(
@@ -761,15 +856,171 @@ def _find_two_column_gutter(
     return (best_valid, best_gutter)
 
 
+def _order_three_column_band(
+    band_blocks: list[dict[str, Any]],
+    band_idx_start: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """Order blocks inside a 3-column horizontal band (handling col-1-2 / col-2-3 2-column spans cleanly)."""
+    has_12 = any(b["column"] == "col-1-2" for b in band_blocks)
+    has_23 = any(b["column"] == "col-2-3" for b in band_blocks)
+
+    def _y_key(b: dict[str, Any]) -> tuple[float, float]:
+        return (round(b["bbox"][1], 1), round(b["bbox"][0], 1))
+
+    out: list[dict[str, Any]] = []
+    if has_12 and not has_23:
+        # Left 2 columns (col-1, col-2, col-1-2) flow top->bottom across col-1-2 dividers, THEN col-3 top->bottom
+        left_area = [b for b in band_blocks if b["column"] in ("col-1", "col-2", "col-1-2")]
+        col3 = sorted([b for b in band_blocks if b["column"] == "col-3"], key=_y_key)
+        spans12 = sorted([b for b in left_area if b["column"] == "col-1-2"], key=_y_key)
+        narrow12 = [b for b in left_area if b["column"] in ("col-1", "col-2")]
+        placed: set[int] = set()
+        sub_idx = 0
+        for sp in spans12:
+            sy0 = sp["bbox"][1]
+            above = [b for b in narrow12 if id(b) not in placed and (b["bbox"][1] + b["bbox"][3]) * 0.5 < sy0]
+            if above:
+                c1 = sorted([b for b in above if b["column"] == "col-1"], key=_y_key)
+                c2 = sorted([b for b in above if b["column"] == "col-2"], key=_y_key)
+                for b in c1 + c2:
+                    b["bandIndex"] = band_idx_start
+                    b["subBandIndex"] = sub_idx
+                    placed.add(id(b))
+                out.extend(c1)
+                out.extend(c2)
+                sub_idx += 1
+            sp["bandIndex"] = band_idx_start
+            sp["subBandIndex"] = sub_idx
+            placed.add(id(sp))
+            out.append(sp)
+            sub_idx += 1
+        rem = [b for b in narrow12 if id(b) not in placed]
+        if rem:
+            c1 = sorted([b for b in rem if b["column"] == "col-1"], key=_y_key)
+            c2 = sorted([b for b in rem if b["column"] == "col-2"], key=_y_key)
+            for b in c1 + c2:
+                b["bandIndex"] = band_idx_start
+                b["subBandIndex"] = sub_idx
+            out.extend(c1)
+            out.extend(c2)
+        for b in col3:
+            b["bandIndex"] = band_idx_start
+            b["subBandIndex"] = 0
+        out.extend(col3)
+        return (out, band_idx_start + 1)
+
+    if has_23 and not has_12:
+        col1 = sorted([b for b in band_blocks if b["column"] == "col-1"], key=_y_key)
+        for b in col1:
+            b["bandIndex"] = band_idx_start
+            b["subBandIndex"] = 0
+        out.extend(col1)
+        right_area = [b for b in band_blocks if b["column"] in ("col-2", "col-3", "col-2-3")]
+        spans23 = sorted([b for b in right_area if b["column"] == "col-2-3"], key=_y_key)
+        narrow23 = [b for b in right_area if b["column"] in ("col-2", "col-3")]
+        placed2: set[int] = set()
+        sub_idx = 0
+        for sp in spans23:
+            sy0 = sp["bbox"][1]
+            above = [b for b in narrow23 if id(b) not in placed2 and (b["bbox"][1] + b["bbox"][3]) * 0.5 < sy0]
+            if above:
+                c2 = sorted([b for b in above if b["column"] == "col-2"], key=_y_key)
+                c3 = sorted([b for b in above if b["column"] == "col-3"], key=_y_key)
+                for b in c2 + c3:
+                    b["bandIndex"] = band_idx_start
+                    b["subBandIndex"] = sub_idx
+                    placed2.add(id(b))
+                out.extend(c2)
+                out.extend(c3)
+                sub_idx += 1
+            sp["bandIndex"] = band_idx_start
+            sp["subBandIndex"] = sub_idx
+            placed2.add(id(sp))
+            out.append(sp)
+            sub_idx += 1
+        rem2 = [b for b in narrow23 if id(b) not in placed2]
+        if rem2:
+            c2 = sorted([b for b in rem2 if b["column"] == "col-2"], key=_y_key)
+            c3 = sorted([b for b in rem2 if b["column"] == "col-3"], key=_y_key)
+            for b in c2 + c3:
+                b["bandIndex"] = band_idx_start
+                b["subBandIndex"] = sub_idx
+            out.extend(c2)
+            out.extend(c3)
+        return (out, band_idx_start + 1)
+
+    # Pure 3-column band: col-1 -> col-2 -> col-3
+    c1 = sorted([b for b in band_blocks if b["column"] == "col-1"], key=_y_key)
+    c2 = sorted([b for b in band_blocks if b["column"] == "col-2"], key=_y_key)
+    c3 = sorted([b for b in band_blocks if b["column"] == "col-3"], key=_y_key)
+    others = sorted([b for b in band_blocks if b["column"] not in ("col-1", "col-2", "col-3")], key=_y_key)
+    for b in c1 + c2 + c3 + others:
+        b["bandIndex"] = band_idx_start
+        b["subBandIndex"] = 0
+    return (c1 + c2 + c3 + others, band_idx_start + 1)
+
+
+def _split_blocks_by_horizontal_title_gap(
+    blocks: list[dict[str, Any]],
+    page_height: float,
+) -> list[list[dict[str, Any]]]:
+    """Split a multi-column page into separate horizontal bands wherever a clean full-width
+    whitespace/rule gap separates vertically stacked articles (e.g., Science magazine Page 1
+    where the previous article fills all 3 columns of the top half and our article starts in
+    the bottom half below a horizontal rule)."""
+    if len(blocks) < 4:
+        return [blocks]
+    # Compute merged vertical intervals across all columns
+    intervals = sorted((b["bbox"][1], b["bbox"][3]) for b in blocks)
+    merged_iv: list[list[float]] = []
+    for y0, y1 in intervals:
+        if not merged_iv or y0 > merged_iv[-1][1] + 16.0:
+            merged_iv.append([y0, y1])
+        else:
+            if y1 > merged_iv[-1][1]:
+                merged_iv[-1][1] = y1
+
+    if len(merged_iv) <= 1:
+        return [blocks]
+
+    # Only cut at clean horizontal gaps that immediately precede a large-font article title
+    # (never split merely because a tall figure plate leaves vertical text whitespace above its caption!)
+    median_f = sorted(b.get("maxFont", 10.0) for b in blocks)[len(blocks) // 2]
+    cut_ys: list[float] = []
+    for i in range(len(merged_iv) - 1):
+        gap_top = merged_iv[i][1]
+        gap_bot = merged_iv[i + 1][0]
+        gap = gap_bot - gap_top
+        below_blocks = [b for b in blocks if b["bbox"][1] >= gap_bot - 1.0 and b["bbox"][1] <= gap_bot + 120.0]
+        has_big_title_below = any(b.get("maxFont", 0.0) >= median_f * 1.35 and len(b["text"]) >= 16 for b in below_blocks)
+        if gap >= 20.0 and has_big_title_below:
+            cut_ys.append((gap_top + gap_bot) * 0.5)
+
+    if not cut_ys:
+        return [blocks]
+
+    groups: list[list[dict[str, Any]]] = []
+    prev_y = -1e9
+    for cy in cut_ys:
+        grp = [b for b in blocks if prev_y <= (b["bbox"][1] + b["bbox"][3]) * 0.5 < cy]
+        if grp:
+            groups.append(grp)
+        prev_y = cy
+    tail = [b for b in blocks if (b["bbox"][1] + b["bbox"][3]) * 0.5 >= prev_y]
+    if tail:
+        groups.append(tail)
+    return groups if len(groups) > 1 else [blocks]
+
+
 def _sort_blocks_reading_order(
     blocks: list[dict[str, Any]],
     page_width: float,
     page_height: float,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Detect per-page layout (single-column vs multi-band two-column) and sort blocks in true reading order.
+    """Detect per-page layout (1-column, 2-column, or 3-column multi-band) and sort blocks in true reading order.
 
-    Annotates each block with `column` ("full" | "left" | "right") and `bandIndex` so the
-    translated HTML can faithfully mirror the original paper's exact layout!
+    Annotates each block with `column` ("full" | "left" | "right" | "col-1" | "col-2" | "col-3" | "col-1-2" | "col-2-3")
+    and `bandIndex` so the translated HTML can faithfully mirror the original paper's exact layout!
     """
     header_limit = page_height * 0.055
     footer_limit = page_height * 0.945
@@ -787,6 +1038,71 @@ def _sort_blocks_reading_order(
 
     if not filtered:
         return ([], {"columnCount": 1, "gutterX": round(page_width * 0.5, 1), "layoutMode": "single-column"})
+
+    # Check 3-column layout FIRST (e.g., Science magazine / PNAS / 3-column journals)
+    is_three_column, (g1, g2) = _find_three_column_gutters(filtered, page_width, page_height)
+    if is_three_column:
+        tol3 = page_width * 0.02
+        wide3: list[dict[str, Any]] = []
+        col3_blocks: list[dict[str, Any]] = []
+        for b in filtered:
+            x0, y0, x1, y1 = b["bbox"]
+            width = x1 - x0
+            crosses_g1 = x0 < g1 - tol3 and x1 > g1 + tol3
+            crosses_g2 = x0 < g2 - tol3 and x1 > g2 + tol3
+            if (crosses_g1 and crosses_g2) or width >= page_width * 0.72:
+                b["column"] = "full"
+                wide3.append(b)
+            elif crosses_g1:
+                b["column"] = "col-1-2"
+                col3_blocks.append(b)
+            elif crosses_g2:
+                b["column"] = "col-2-3"
+                col3_blocks.append(b)
+            else:
+                cx = (x0 + x1) * 0.5
+                if cx <= g1:
+                    b["column"] = "col-1"
+                elif cx <= g2:
+                    b["column"] = "col-2"
+                else:
+                    b["column"] = "col-3"
+                col3_blocks.append(b)
+
+        wide3.sort(key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+        ordered3: list[dict[str, Any]] = []
+        band_idx3 = 0
+        placed3: set[int] = set()
+
+        for wb in wide3:
+            wy0 = wb["bbox"][1]
+            band_cols = [cb for cb in col3_blocks if id(cb) not in placed3 and (cb["bbox"][1] + cb["bbox"][3]) * 0.5 < wy0]
+            if band_cols:
+                for sub_grp in _split_blocks_by_horizontal_title_gap(band_cols, page_height):
+                    chunk, band_idx3 = _order_three_column_band(sub_grp, band_idx3)
+                    for c in chunk:
+                        placed3.add(id(c))
+                    ordered3.extend(chunk)
+            wb["bandIndex"] = band_idx3
+            wb["subBandIndex"] = 0
+            placed3.add(id(wb))
+            ordered3.append(wb)
+            band_idx3 += 1
+
+        tail3 = [cb for cb in col3_blocks if id(cb) not in placed3]
+        if tail3:
+            for sub_grp in _split_blocks_by_horizontal_title_gap(tail3, page_height):
+                chunk, band_idx3 = _order_three_column_band(sub_grp, band_idx3)
+                ordered3.extend(chunk)
+
+        return (
+            ordered3,
+            {
+                "columnCount": 3,
+                "gutters": [round(g1, 1), round(g2, 1)],
+                "layoutMode": "three-column-mixed" if (wide3 or any(b["column"] in ("col-1-2", "col-2-3") for b in col3_blocks)) else "three-column",
+            },
+        )
 
     is_two_column, gutter_x = _find_two_column_gutter(filtered, page_width, page_height)
 
@@ -1128,10 +1444,18 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                 )
                 continue
 
-            # Stop immediately if Nature Portfolio Reporting Summary appendix starts
-            page_joined_preview = " ".join(b["text"] for b in page_blocks[:6])
+            # Stop immediately if Nature Portfolio Reporting Summary or Science/AAAS publisher reprint cover page starts
+            page_joined_preview = " ".join(b["text"] for b in page_blocks[:8])
             if re.search(r"nature\s+portfolio\s*\|\s*reporting\s+summary", page_joined_preview, re.I):
                 skipped_sections.append({"category": "reporting_summary", "heading": "Reporting Summary", "page": page_num})
+                stop_entire_doc = True
+                break
+            if page_idx > start_page_idx and re.search(
+                r"(?:Science\s*\(ISSN\s+[\d\-]+\)\s+is\s+published\s+by\s+the\s+American\s+Association|View\s+the\s+article\s+online\s+https?://www\.science\.org)",
+                page_joined_preview,
+                re.I,
+            ):
+                skipped_sections.append({"category": "publisher_reprint_page", "heading": "Science 版权/在线导览尾页", "page": page_num})
                 stop_entire_doc = True
                 break
 
@@ -1140,9 +1464,19 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
             page_layout_info = pdata["layoutInfo"]
 
             # On the target article's start page, trim any preceding blocks from the previous article
+            # (both blocks before start_block_idx in reading order AND any column block sitting strictly above a wide/multi-col title)
             if page_idx == start_page_idx and start_block_idx > 0:
-                trimmed_prefix = ordered_blocks[:start_block_idx]
-                ordered_blocks = ordered_blocks[start_block_idx:]
+                title_blk = ordered_blocks[start_block_idx]
+                title_y0 = title_blk["bbox"][1]
+                title_is_multi = title_blk.get("column") in ("full", "col-1-2", "col-2-3")
+                trimmed_prefix = list(ordered_blocks[:start_block_idx])
+                kept_after: list[dict[str, Any]] = []
+                for b in ordered_blocks[start_block_idx:]:
+                    if title_is_multi and b["bbox"][3] < title_y0 - 8.0:
+                        trimmed_prefix.append(b)
+                    else:
+                        kept_after.append(b)
+                ordered_blocks = kept_after
                 non_chrome_trimmed = [
                     b
                     for b in trimmed_prefix
@@ -1166,12 +1500,74 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
             page_layouts.append(page_layout_info)
             page_graphics = _collect_graphic_rects(page, fitz)
 
-            # Build figure-interior text exclusion zones (padded graphic boxes, clamped strictly above captions)
+            # Build figure-interior text exclusion zones & exclusive nearest-graphic assignment per caption
+            caption_entries: list[tuple[int, Any, str]] = []
             caption_rects: list[Any] = []
-            for blk in ordered_blocks:
-                is_cap, _ = _is_figure_caption_block(blk["text"], blk["isBold"])
-                if is_cap:
-                    caption_rects.append(fitz.Rect(blk["bbox"]))
+            for b_i, blk in enumerate(ordered_blocks):
+                is_cap, f_lab = _is_figure_caption_block(blk["text"], blk["isBold"])
+                if is_cap and f_lab:
+                    cr = fitz.Rect(blk["bbox"])
+                    caption_entries.append((b_i, cr, f_lab))
+                    caption_rects.append(cr)
+
+            # Assign each graphic rect on this page exclusively to its best-matching caption
+            # (handles side-by-side, L-wrapped Fig. 1, cutout Fig. 3, and standard above-caption Fig. 4!)
+            graphics_by_cap_idx: dict[int, list[Any]] = {}
+            for g in page_graphics:
+                best_cap_i = -1
+                best_dist = 1e9
+                for b_i, cr, _f_lab in caption_entries:
+                    v_overlap = min(g.y1, cr.y1) - max(g.y0, cr.y0)
+                    h_overlap = min(g.x1, cr.x1) - max(g.x0, cr.x0)
+                    if v_overlap >= 8.0:
+                        # Side-by-side, L-shaped wrap, or cutout caption (distance = horizontal gap or 0 if overlapping)
+                        h_gap = max(0.0, max(g.x0 - cr.x1, cr.x0 - g.x1))
+                        dist = h_gap * 0.5
+                    elif g.y1 <= cr.y0 + 45.0:
+                        # Graphic sits above caption
+                        v_gap = max(0.0, cr.y0 - g.y1)
+                        h_pen = 0.0 if h_overlap > -25.0 else abs(h_overlap) * 0.8
+                        dist = v_gap + h_pen
+                    elif cr.y1 <= g.y0 + 45.0:
+                        # Rare: caption sits directly above graphic
+                        v_gap = max(0.0, g.y0 - cr.y1)
+                        h_pen = 0.0 if h_overlap > -25.0 else abs(h_overlap) * 0.8
+                        dist = v_gap + h_pen + 45.0
+                    else:
+                        continue
+                    if dist < best_dist and dist <= 260.0:
+                        best_dist = dist
+                        best_cap_i = b_i
+                if best_cap_i >= 0:
+                    graphics_by_cap_idx.setdefault(best_cap_i, []).append(g)
+
+            # Identify blocks immediately below a caption that are split continuations of that caption
+            # (e.g., Science Fig. 3 where line 1 sits in a col-1 cutout and lines 2..N sit right below across col-1-2)
+            caption_cont_indices: dict[int, int] = {}
+            for b_i, cr, _f_lab in caption_entries:
+                for cand_i, nxt_blk in enumerate(ordered_blocks):
+                    if cand_i == b_i or cand_i in caption_cont_indices:
+                        continue
+                    nx0, ny0, nx1, ny1 = nxt_blk["bbox"]
+                    nxt_is_cap, _ = _is_figure_caption_block(nxt_blk["text"], nxt_blk["isBold"])
+                    if (
+                        not nxt_is_cap
+                        and -4.0 <= (ny0 - cr.y1) <= 24.0
+                        and abs(nx0 - cr.x0) <= 32.0
+                        and len(nxt_blk["text"]) >= 25
+                        and (
+                            nxt_blk["text"][0].islower()
+                            or re.match(r"^\([A-Z]\)", nxt_blk["text"])
+                            or _is_sentence_incomplete(ordered_blocks[b_i]["text"])
+                        )
+                    ):
+                        caption_cont_indices[cand_i] = b_i
+                        caption_rects.append(fitz.Rect(nxt_blk["bbox"]))
+                        # Adopt the wider caption body's column/subBand (e.g., col-1-2) for mirrored rendering
+                        if nxt_blk.get("column") in ("col-1-2", "col-2-3", "full"):
+                            ordered_blocks[b_i]["column"] = nxt_blk["column"]
+                            ordered_blocks[b_i]["subBandIndex"] = nxt_blk.get("subBandIndex", ordered_blocks[b_i].get("subBandIndex", 0))
+                        break
 
             fig_exclusion_zones: list[Any] = []
             for g in page_graphics:
@@ -1190,8 +1586,8 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
 
             # Also if a page has a figure caption in the middle/bottom and graphics above it,
             # merge the graphic band above that caption so axis labels between subplots are excluded too
-            for cr in caption_rects:
-                above_graphics = [g for g in page_graphics if g.y1 <= cr.y0 + 30]
+            for b_i, cr, _f_lab in caption_entries:
+                above_graphics = [g for g in graphics_by_cap_idx.get(b_i, []) if g.y1 <= cr.y0 + 30]
                 if above_graphics:
                     band = fitz.Rect(above_graphics[0])
                     for g in above_graphics[1:]:
@@ -1206,6 +1602,7 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                         fig_exclusion_zones.append(band)
 
             page_total_chars = sum(len(b["text"]) for b in ordered_blocks)
+            para_by_blk_pos: dict[int, dict[str, Any]] = {}
 
             for blk_pos, blk in enumerate(ordered_blocks):
                 text = blk["text"]
@@ -1231,7 +1628,16 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                     stats["removedHeaderFooter"] += 1
                     continue
 
-                # 2. Identify figure captions FIRST (never discard captions!)
+                # 2. Identify figure captions & split caption continuations FIRST (never discard captions!)
+                if blk_pos in caption_cont_indices:
+                    parent_cap_para = para_by_blk_pos.get(caption_cont_indices[blk_pos])
+                    if parent_cap_para is not None:
+                        parent_cap_para["text"] = _join_texts(parent_cap_para["text"], text)
+                        for fig in figures:
+                            if fig.get("captionParagraphId") == parent_cap_para["id"]:
+                                fig["caption"] = parent_cap_para["text"]
+                        continue
+
                 is_caption, fig_label = _is_figure_caption_block(text, blk["isBold"])
 
                 # 2.5 Magazine boundary check AFTER References / end-of-article markers:
@@ -1325,22 +1731,23 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                 else:
                     block_role = "body"
 
-                paragraphs.append(
-                    {
-                        "id": pid,
-                        "page": page_num,
-                        "section": current_section,
-                        "column": blk.get("column", "full"),
-                        "bandIndex": int(blk.get("bandIndex", 0)),
-                        "blockRole": block_role,
-                        "fontScale": font_scale,
-                        "isBold": bool(blk["isBold"]),
-                        "isHeading": is_heading,
-                        "isCaption": is_caption,
-                        "figureLabel": fig_label,
-                        "text": text,
-                    }
-                )
+                para_obj = {
+                    "id": pid,
+                    "page": page_num,
+                    "section": current_section,
+                    "column": blk.get("column", "full"),
+                    "bandIndex": int(blk.get("bandIndex", 0)),
+                    "subBandIndex": int(blk.get("subBandIndex", 0)),
+                    "blockRole": block_role,
+                    "fontScale": font_scale,
+                    "isBold": bool(blk["isBold"]),
+                    "isHeading": is_heading,
+                    "isCaption": is_caption,
+                    "figureLabel": fig_label,
+                    "text": text,
+                }
+                paragraphs.append(para_obj)
+                para_by_blk_pos[blk_pos] = para_obj
 
                 # 6. Extract verified figure image when encountering a figure caption
                 if extract_figures and is_caption and fig_label:
@@ -1349,11 +1756,7 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                         seen_fig_labels.add(norm_label)
                         cap_rect = fitz.Rect(bbox)
 
-                        candidate_rects = [
-                            r
-                            for r in page_graphics
-                            if r.y1 <= cap_rect.y0 + 35 or (abs(r.y0 - cap_rect.y0) < 220 and not r.intersects(cap_rect))
-                        ]
+                        candidate_rects = graphics_by_cap_idx.get(blk_pos, [])
                         target_page = page
                         target_page_num = page_num
                         clip_rect = None
@@ -1362,11 +1765,12 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                             clip_rect = fitz.Rect(candidate_rects[0])
                             for r in candidate_rects[1:]:
                                 clip_rect |= r
+                            is_strictly_above = clip_rect.y1 <= cap_rect.y0 + 18.0
                             clip_rect = fitz.Rect(
-                                max(0, clip_rect.x0 - 12),
-                                max(0, clip_rect.y0 - 12),
-                                min(pw, clip_rect.x1 + 12),
-                                min(ph, min(clip_rect.y1 + 10, cap_rect.y0 - 2) if clip_rect.y1 <= cap_rect.y0 + 12 else clip_rect.y1 + 10),
+                                max(0, clip_rect.x0 - 10),
+                                max(0, clip_rect.y0 - 10),
+                                min(pw, clip_rect.x1 + 10),
+                                min(ph, min(clip_rect.y1 + 8, cap_rect.y0 - 2) if is_strictly_above else clip_rect.y1 + 8),
                             )
                         elif prev_page_index == page_idx - 1 and prev_page_graphics and prev_page_text_len < 650:
                             target_page = doc[prev_page_index]
@@ -1397,11 +1801,26 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                                 is_extended = bool(re.search(r"(?:Extended\s+Data|Supplementary|Supplemental)", fig_label, re.I))
                                 fig_width_ratio = clip_rect.width / max(target_page.rect.width, 1.0)
                                 fig_cx = (clip_rect.x0 + clip_rect.x1) * 0.5
-                                fig_col = (
-                                    "full"
-                                    if fig_width_ratio >= 0.55
-                                    else ("left" if fig_cx <= target_page.rect.width * 0.5 else "right")
-                                )
+                                if page_layout_info.get("columnCount") == 3:
+                                    g1_f, g2_f = page_layout_info.get("gutters", [target_page.rect.width / 3.0, target_page.rect.width * 2.0 / 3.0])
+                                    if fig_width_ratio >= 0.72:
+                                        fig_col = "full"
+                                    elif clip_rect.x0 < g1_f and clip_rect.x1 > g1_f and clip_rect.x1 <= g2_f + 16:
+                                        fig_col = "col-1-2"
+                                    elif clip_rect.x0 >= g1_f - 16 and clip_rect.x0 < g2_f and clip_rect.x1 > g2_f:
+                                        fig_col = "col-2-3"
+                                    elif fig_cx <= g1_f:
+                                        fig_col = "col-1"
+                                    elif fig_cx <= g2_f:
+                                        fig_col = "col-2"
+                                    else:
+                                        fig_col = "col-3"
+                                else:
+                                    fig_col = (
+                                        "full"
+                                        if fig_width_ratio >= 0.55
+                                        else ("left" if fig_cx <= target_page.rect.width * 0.5 else "right")
+                                    )
                                 figures.append(
                                     {
                                         "id": f"FIG_{len(figures) + 1:02d}",
@@ -1409,6 +1828,7 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                                         "isMainFigure": not is_extended,
                                         "column": fig_col,
                                         "bandIndex": int(blk.get("bandIndex", 0)),
+                                        "subBandIndex": int(blk.get("subBandIndex", 0)),
                                         "caption": text,
                                         "page": target_page_num,
                                         "captionPage": page_num,
@@ -1448,26 +1868,45 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
         total_chars = sum(len(p["text"]) for p in paragraphs)
         main_fig_count = sum(1 for f in figures if f.get("isMainFigure", True))
 
-        # Summarize overall document layout profile from per-page detections
-        two_col_pages = sum(1 for pl in page_layouts if pl.get("columnCount", 1) >= 2)
-        one_col_pages = len(page_layouts) - two_col_pages
-        if two_col_pages == 0:
+        # Summarize overall document layout profile from per-page detections (1/2/3-column aware!)
+        three_col_pages = sum(1 for pl in page_layouts if pl.get("columnCount", 1) == 3)
+        two_col_pages = sum(1 for pl in page_layouts if pl.get("columnCount", 1) == 2)
+        one_col_pages = sum(1 for pl in page_layouts if pl.get("columnCount", 1) == 1)
+
+        def _fmt_breakdown() -> str:
+            parts = []
+            if three_col_pages:
+                parts.append(f"三栏 {three_col_pages} 页")
+            if two_col_pages:
+                parts.append(f"双栏 {two_col_pages} 页")
+            if one_col_pages:
+                parts.append(f"单栏 {one_col_pages} 页")
+            return " / ".join(parts)
+
+        if three_col_pages > 0 and two_col_pages == 0 and one_col_pages == 0:
+            doc_layout_type = "three-column"
+            doc_layout_label = "三栏排版"
+        elif three_col_pages > 0 and three_col_pages >= two_col_pages and three_col_pages >= one_col_pages:
+            doc_layout_type = "three-column-mixed"
+            doc_layout_label = f"三栏为主混合排版（{_fmt_breakdown()}）"
+        elif two_col_pages == 0 and three_col_pages == 0:
             doc_layout_type = "single-column"
             doc_layout_label = "单栏排版"
-        elif one_col_pages == 0:
+        elif one_col_pages == 0 and three_col_pages == 0:
             doc_layout_type = "two-column"
             doc_layout_label = "双栏排版"
-        elif two_col_pages >= one_col_pages:
+        elif two_col_pages >= one_col_pages and two_col_pages >= three_col_pages:
             doc_layout_type = "two-column-mixed"
-            doc_layout_label = f"双栏为主混合排版（双栏 {two_col_pages} 页 / 单栏 {one_col_pages} 页）"
+            doc_layout_label = f"双栏为主混合排版（{_fmt_breakdown()}）"
         else:
             doc_layout_type = "single-column-mixed"
-            doc_layout_label = f"单栏为主混合排版（单栏 {one_col_pages} 页 / 双栏 {two_col_pages} 页）"
+            doc_layout_label = f"单栏为主混合排版（{_fmt_breakdown()}）"
 
         layout_profile = {
             "layoutType": doc_layout_type,
             "layoutLabel": doc_layout_label,
             "pageCount": page_count,
+            "threeColumnPages": three_col_pages,
             "twoColumnPages": two_col_pages,
             "singleColumnPages": one_col_pages,
             "pageLayouts": page_layouts,

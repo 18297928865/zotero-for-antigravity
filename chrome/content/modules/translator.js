@@ -560,6 +560,7 @@
         section: p.section,
         column: p.column || "full",
         bandIndex: Number.isFinite(Number(p.bandIndex)) ? Number(p.bandIndex) : 0,
+        subBandIndex: Number.isFinite(Number(p.subBandIndex)) ? Number(p.subBandIndex) : 0,
         blockRole: p.blockRole || (p.isHeading ? "heading-1" : p.isCaption ? "caption" : "body"),
         fontScale: p.fontScale || 1.0,
         isBold: Boolean(p.isBold),

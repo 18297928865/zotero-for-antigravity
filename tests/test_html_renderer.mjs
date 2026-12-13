@@ -197,3 +197,52 @@ test("Optional preserveOriginalLayout=false enables flow mode with near-prose Ma
   const capMatches = articleBody.match(/睡眠期间的瞳孔动态/g) || [];
   assert.equal(capMatches.length, 1);
 });
+
+test("Mirrors 3-column Science magazine layout with col-1-2 spanning title/figures and parallel col-3 prose", () => {
+  const html = AG.HtmlRenderer.renderTranslatedHtml({
+    title: "ATFS-1 Three-Column Science Paper",
+    meta: { parentItemKey: "ITEM04", model: "gemini-4-neon-high" },
+    layoutProfile: {
+      layoutType: "three-column-mixed",
+      layoutLabel: "三栏为主混合排版（三栏 2 页 / 单栏 1 页）",
+      pageCount: 2,
+      threeColumnPages: 2,
+      twoColumnPages: 0,
+      singleColumnPages: 0,
+      pageLayouts: [
+        { page: 1, columnCount: 3, layoutType: "three-column-mixed" },
+        { page: 2, columnCount: 3, layoutType: "three-column" },
+      ],
+    },
+    paragraphs: [
+      { id: "P0001", page: 1, column: "col-1-2", bandIndex: 0, subBandIndex: 0, blockRole: "title", en: "Title", zh: "线粒体导入效率调控 UPRmt" },
+      { id: "P0002", page: 1, column: "col-1", bandIndex: 0, subBandIndex: 1, blockRole: "body", en: "Col 1 prose.", zh: "第一栏正文。" },
+      { id: "P0003", page: 1, column: "col-2", bandIndex: 0, subBandIndex: 1, blockRole: "body", en: "Col 2 prose.", zh: "第二栏正文。" },
+      { id: "P0004", page: 1, column: "col-1-2", bandIndex: 0, subBandIndex: 2, blockRole: "caption", isCaption: true, figureLabel: "Fig. 3", en: "Fig. 3. Caption.", zh: "Fig. 3. 跨1+2栏图注。" },
+      { id: "P0005", page: 1, column: "col-3", bandIndex: 0, subBandIndex: 0, blockRole: "body", en: "Col 3 prose.", zh: "第三栏并行正文。" },
+    ],
+    figures: [
+      {
+        id: "FIG_03",
+        label: "Fig. 3",
+        isMainFigure: true,
+        column: "col-1-2",
+        bandIndex: 0,
+        subBandIndex: 2,
+        page: 1,
+        captionPage: 1,
+        captionParagraphId: "P0004",
+        afterParagraphId: "P0004",
+        dataUri: "data:image/png;base64,iVBORw0KGgo=",
+      },
+    ],
+  });
+
+  assert.ok(html.includes("原文排版：三栏为主混合排版（三栏 2 页 / 单栏 1 页）"));
+  assert.ok(html.includes("ag-page-3col"));
+  assert.ok(html.includes("三栏原版"));
+  assert.ok(html.includes('class="ag-band ag-band-3col-12"'));
+  assert.ok(html.includes('<div class="ag-sub-2col">'));
+  assert.ok(html.includes('<div class="ag-col ag-col-3">'));
+  assert.ok(html.includes('id="fig-fig_03"'));
+});
