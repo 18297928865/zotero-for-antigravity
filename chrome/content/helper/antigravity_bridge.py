@@ -483,9 +483,96 @@ def _detect_skip_category(heading_text: str) -> str | None:
     return None
 
 
-def _sort_blocks_reading_order(blocks: list[dict[str, Any]], page_width: float, page_height: float) -> list[dict[str, Any]]:
-    """Sort PDF text blocks in true 2-column academic reading order (top span -> left col -> right col -> bottom span)."""
-    mid_x = page_width * 0.5
+def _find_two_column_gutter(
+    blocks: list[dict[str, Any]],
+    page_width: float,
+    page_height: float,
+) -> tuple[bool, float]:
+    """Histogram-projection vertical whitespace gutter detector.
+
+    Finds the true column gutter anywhere within [38%, 62%] of page width (handling asymmetric margins
+    such as Europe PMC watermarks), and verifies real side-by-side text on both sides even if one
+    column contains only 1 tall paragraph (e.g., Nature Page 1) or short staggered paragraphs.
+    """
+    if not blocks or page_width <= 0:
+        return (False, page_width * 0.5)
+
+    # Consider body-zone narrow blocks (<56% page width, outside top/bottom chrome edges)
+    narrow = [
+        b
+        for b in blocks
+        if (b["bbox"][2] - b["bbox"][0]) < page_width * 0.56
+        and b["bbox"][3] > page_height * 0.08
+        and b["bbox"][1] < page_height * 0.92
+        and len(b["text"]) >= 12
+    ]
+    if len(narrow) < 2:
+        return (False, page_width * 0.5)
+
+    # Sweep candidate gutter X positions from 38% to 62% of page width in 2% steps
+    best_gutter = page_width * 0.5
+    best_score = -1.0
+    best_valid = False
+
+    for pct in range(38, 63, 2):
+        gx = page_width * (pct / 100.0)
+        tol = page_width * 0.025
+        left_b = [b for b in narrow if b["bbox"][2] <= gx + tol]
+        right_b = [b for b in narrow if b["bbox"][0] >= gx - tol]
+        if not left_b or not right_b:
+            continue
+
+        # 1. Direct block-to-block vertical overlap
+        overlap_total = 0.0
+        for lb in left_b:
+            ly0, ly1 = lb["bbox"][1], lb["bbox"][3]
+            for rb in right_b:
+                ry0, ry1 = rb["bbox"][1], rb["bbox"][3]
+                ov = min(ly1, ry1) - max(ly0, ry0)
+                if ov >= 8.0:
+                    overlap_total += ov
+
+        # 2. Column-span vertical overlap (catches staggered short paragraphs in true 2-column grids)
+        left_y0 = min(b["bbox"][1] for b in left_b)
+        left_y1 = max(b["bbox"][3] for b in left_b)
+        right_y0 = min(b["bbox"][1] for b in right_b)
+        right_y1 = max(b["bbox"][3] for b in right_b)
+        span_overlap = min(left_y1, right_y1) - max(left_y0, right_y0)
+
+        has_real_side_by_side = (overlap_total >= 10.0) or (
+            span_overlap >= 45.0 and (len(left_b) + len(right_b)) >= 3
+        )
+        if not has_real_side_by_side:
+            continue
+
+        # Count how many narrow prose blocks cross the candidate gutter (fewer crossings = cleaner gutter)
+        crossings = sum(1 for b in narrow if b["bbox"][0] < gx - tol and b["bbox"][2] > gx + tol)
+        center_bonus = 1.0 - abs(pct - 50) / 30.0
+        score = (
+            overlap_total
+            + max(span_overlap, 0.0) * 0.4
+            + (len(left_b) + len(right_b)) * 20.0
+            - crossings * 65.0
+            + center_bonus * 25.0
+        )
+        if score > best_score:
+            best_score = score
+            best_gutter = gx
+            best_valid = True
+
+    return (best_valid, best_gutter)
+
+
+def _sort_blocks_reading_order(
+    blocks: list[dict[str, Any]],
+    page_width: float,
+    page_height: float,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Detect per-page layout (single-column vs multi-band two-column) and sort blocks in true reading order.
+
+    Annotates each block with `column` ("full" | "left" | "right") and `bandIndex` so the
+    translated HTML can faithfully mirror the original paper's exact layout!
+    """
     header_limit = page_height * 0.055
     footer_limit = page_height * 0.945
 
@@ -495,83 +582,91 @@ def _sort_blocks_reading_order(blocks: list[dict[str, Any]], page_width: float, 
         text = b["text"].strip()
         if not text:
             continue
-        # Drop tiny running page numbers in extreme top/bottom margins
         if (y1 <= header_limit or y0 >= footer_limit) and len(text) <= 85:
             if re.match(r"^[\d\s\-–—|/]+$", text) or len(text) < 40:
                 continue
         filtered.append(b)
 
     if not filtered:
-        return []
+        return ([], {"columnCount": 1, "gutterX": round(page_width * 0.5, 1), "layoutMode": "single-column"})
 
-    # Check if page actually has two-column layout:
-    # Support BOTH >=2 blocks per column AND pages like Nature p.1 where one column has only 1 tall paragraph!
-    left_narrow = [
-        b
-        for b in filtered
-        if b["bbox"][2] <= mid_x + page_width * 0.05 and (b["bbox"][2] - b["bbox"][0]) < page_width * 0.56
-    ]
-    right_narrow = [
-        b
-        for b in filtered
-        if b["bbox"][0] >= mid_x - page_width * 0.05 and (b["bbox"][2] - b["bbox"][0]) < page_width * 0.56
-    ]
+    is_two_column, gutter_x = _find_two_column_gutter(filtered, page_width, page_height)
 
-    has_side_by_side_overlap = False
-    for lb in left_narrow:
-        ly0, ly1 = lb["bbox"][1], lb["bbox"][3]
-        for rb in right_narrow:
-            ry0, ry1 = rb["bbox"][1], rb["bbox"][3]
-            overlap_y = min(ly1, ry1) - max(ly0, ry0)
-            if overlap_y >= 12.0:
-                has_side_by_side_overlap = True
-                break
-        if has_side_by_side_overlap:
-            break
-
-    is_two_column = (len(left_narrow) >= 2 and len(right_narrow) >= 2) or (
-        len(left_narrow) >= 1 and len(right_narrow) >= 1 and has_side_by_side_overlap
-    )
     if not is_two_column:
-        return sorted(filtered, key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+        ordered = sorted(filtered, key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+        for b in ordered:
+            b["column"] = "full"
+            b["bandIndex"] = 0
+        return (
+            ordered,
+            {"columnCount": 1, "gutterX": round(gutter_x, 1), "layoutMode": "single-column"},
+        )
 
-    # Partition into: top full-width banners, left column, right column, bottom full-width blocks
-    top_wide: list[dict[str, Any]] = []
-    left_col: list[dict[str, Any]] = []
-    right_col: list[dict[str, Any]] = []
-    bottom_wide: list[dict[str, Any]] = []
-
-    col_top_y = min(b["bbox"][1] for b in (left_narrow + right_narrow))
-    col_bot_y = max(b["bbox"][3] for b in (left_narrow + right_narrow))
+    # Multi-band two-column partitioning:
+    # Full-width / gutter-spanning elements (title, abstract, spanning figures/captions) act as horizontal band
+    # separators, preserving exact layout when a page mixes full-width top/middle/bottom sections with 2-column bands!
+    tol = page_width * 0.025
+    wide_blocks: list[dict[str, Any]] = []
+    col_blocks: list[dict[str, Any]] = []
 
     for b in filtered:
         x0, y0, x1, y1 = b["bbox"]
         width = x1 - x0
-        is_wide = width >= page_width * 0.55 and x0 < mid_x < x1
+        crosses_gutter = x0 < gutter_x - tol and x1 > gutter_x + tol
+        is_wide = crosses_gutter or width >= page_width * 0.56
         if is_wide:
-            if y1 <= col_top_y + 20:
-                top_wide.append(b)
-            elif y0 >= col_bot_y - 20:
-                bottom_wide.append(b)
-            else:
-                # Mid-page spanning caption/figure header: put near top or bottom by vertical position
-                if y0 < page_height * 0.45:
-                    top_wide.append(b)
-                else:
-                    bottom_wide.append(b)
+            b["column"] = "full"
+            wide_blocks.append(b)
         else:
             cx = (x0 + x1) * 0.5
-            if cx <= mid_x:
-                left_col.append(b)
-            else:
-                right_col.append(b)
+            b["column"] = "left" if cx <= gutter_x else "right"
+            col_blocks.append(b)
 
-    top_wide.sort(key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
-    left_col.sort(key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
-    right_col.sort(key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
-    bottom_wide.sort(key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+    wide_blocks.sort(key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
 
-    return top_wide + left_col + right_col + bottom_wide
+    # Partition column blocks into vertical bands separated by wide_blocks' vertical intervals
+    ordered_out: list[dict[str, Any]] = []
+    band_idx = 0
+    prev_y = -1e9
+
+    for wb in wide_blocks:
+        wy0, wy1 = wb["bbox"][1], wb["bbox"][3]
+        band_cols = [cb for cb in col_blocks if prev_y <= (cb["bbox"][1] + cb["bbox"][3]) * 0.5 < wy0]
+        if band_cols:
+            lefts = sorted([c for c in band_cols if c["column"] == "left"], key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+            rights = sorted([c for c in band_cols if c["column"] == "right"], key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+            for c in lefts + rights:
+                c["bandIndex"] = band_idx
+            ordered_out.extend(lefts)
+            ordered_out.extend(rights)
+            band_idx += 1
+
+        wb["bandIndex"] = band_idx
+        ordered_out.append(wb)
+        band_idx += 1
+        prev_y = wy0 + 1e-3  # ensure each col_block is assigned to at most one band
+
+    # Remaining column blocks below the last wide block
+    tail_cols = [cb for cb in col_blocks if (cb["bbox"][1] + cb["bbox"][3]) * 0.5 >= prev_y]
+    # Guard against any col_block whose midpoint fell right inside a wide block's [wy0, wy1]
+    placed_ids = {id(x) for x in ordered_out}
+    tail_cols = [cb for cb in col_blocks if id(cb) not in placed_ids]
+    if tail_cols:
+        lefts = sorted([c for c in tail_cols if c["column"] == "left"], key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+        rights = sorted([c for c in tail_cols if c["column"] == "right"], key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))
+        for c in lefts + rights:
+            c["bandIndex"] = band_idx
+        ordered_out.extend(lefts)
+        ordered_out.extend(rights)
+
+    return (
+        ordered_out,
+        {
+            "columnCount": 2,
+            "gutterX": round(gutter_x, 1),
+            "layoutMode": "two-column-mixed" if wide_blocks else "two-column",
+        },
+    )
 
 
 def _collect_graphic_rects(page: Any, fitz_mod: Any) -> list[Any]:
@@ -729,6 +824,7 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
         paragraphs: list[dict[str, Any]] = []
         figures: list[dict[str, Any]] = []
         skipped_sections: list[dict[str, Any]] = []
+        page_layouts: list[dict[str, Any]] = []
         seen_fig_labels: set[str] = set()
 
         stats = {
@@ -801,7 +897,12 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                 break
 
             median_font = sorted(font_sizes)[len(font_sizes) // 2] if font_sizes else 10.0
-            ordered_blocks = _sort_blocks_reading_order(page_blocks, pw, ph)
+            ordered_blocks, page_layout_info = _sort_blocks_reading_order(page_blocks, pw, ph)
+            page_layout_info["page"] = page_num
+            page_layout_info["pageWidth"] = round(pw, 1)
+            page_layout_info["pageHeight"] = round(ph, 1)
+            page_layout_info["medianFont"] = round(median_font, 2)
+            page_layouts.append(page_layout_info)
             page_graphics = _collect_graphic_rects(page, fitz)
 
             # Build figure-interior text exclusion zones (padded graphic boxes, clamped strictly above captions)
@@ -910,11 +1011,28 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
 
                 para_counter += 1
                 pid = f"P{para_counter:04d}"
+                font_scale = round(blk["maxFont"] / max(median_font, 1.0), 2)
+                if page_num == 1 and para_counter == 1 and font_scale >= 1.25:
+                    block_role = "title"
+                elif is_heading:
+                    block_role = "heading-1" if font_scale >= 1.15 else "heading-2"
+                elif is_caption:
+                    block_role = "caption"
+                elif page_num == 1 and para_counter <= 3 and blk["isBold"] and len(text) >= 120:
+                    block_role = "abstract"
+                else:
+                    block_role = "body"
+
                 paragraphs.append(
                     {
                         "id": pid,
                         "page": page_num,
                         "section": current_section,
+                        "column": blk.get("column", "full"),
+                        "bandIndex": int(blk.get("bandIndex", 0)),
+                        "blockRole": block_role,
+                        "fontScale": font_scale,
+                        "isBold": bool(blk["isBold"]),
                         "isHeading": is_heading,
                         "isCaption": is_caption,
                         "figureLabel": fig_label,
@@ -975,11 +1093,20 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                             )
                             if dims:
                                 is_extended = bool(re.search(r"(?:Extended\s+Data|Supplementary|Supplemental)", fig_label, re.I))
+                                fig_width_ratio = clip_rect.width / max(target_page.rect.width, 1.0)
+                                fig_cx = (clip_rect.x0 + clip_rect.x1) * 0.5
+                                fig_col = (
+                                    "full"
+                                    if fig_width_ratio >= 0.55
+                                    else ("left" if fig_cx <= target_page.rect.width * 0.5 else "right")
+                                )
                                 figures.append(
                                     {
                                         "id": f"FIG_{len(figures) + 1:02d}",
                                         "label": fig_label,
                                         "isMainFigure": not is_extended,
+                                        "column": fig_col,
+                                        "bandIndex": int(blk.get("bandIndex", 0)),
                                         "caption": text,
                                         "page": target_page_num,
                                         "captionPage": page_num,
@@ -1018,6 +1145,32 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
 
         total_chars = sum(len(p["text"]) for p in paragraphs)
         main_fig_count = sum(1 for f in figures if f.get("isMainFigure", True))
+
+        # Summarize overall document layout profile from per-page detections
+        two_col_pages = sum(1 for pl in page_layouts if pl.get("columnCount", 1) >= 2)
+        one_col_pages = len(page_layouts) - two_col_pages
+        if two_col_pages == 0:
+            doc_layout_type = "single-column"
+            doc_layout_label = "单栏排版"
+        elif one_col_pages == 0:
+            doc_layout_type = "two-column"
+            doc_layout_label = "双栏排版"
+        elif two_col_pages >= one_col_pages:
+            doc_layout_type = "two-column-mixed"
+            doc_layout_label = f"双栏为主混合排版（双栏 {two_col_pages} 页 / 单栏 {one_col_pages} 页）"
+        else:
+            doc_layout_type = "single-column-mixed"
+            doc_layout_label = f"单栏为主混合排版（单栏 {one_col_pages} 页 / 双栏 {two_col_pages} 页）"
+
+        layout_profile = {
+            "layoutType": doc_layout_type,
+            "layoutLabel": doc_layout_label,
+            "pageCount": page_count,
+            "twoColumnPages": two_col_pages,
+            "singleColumnPages": one_col_pages,
+            "pageLayouts": page_layouts,
+        }
+
         return {
             "ok": True,
             "parser": "pymupdf",
@@ -1025,11 +1178,14 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
             "pageCount": page_count,
             "paragraphCount": len(paragraphs),
             "totalChars": total_chars,
+            "layoutProfile": layout_profile,
             "paragraphs": paragraphs,
             "figures": figures,
             "skippedSections": skipped_sections,
             "extractionReport": {
                 **stats,
+                "layoutType": doc_layout_type,
+                "layoutLabel": doc_layout_label,
                 "cleanParagraphs": len(paragraphs),
                 "cleanChars": total_chars,
                 "mainFigures": main_fig_count,
@@ -1071,17 +1227,36 @@ def _parse_pdf_fallback_pypdf(pdf_path: str, skip_refs: bool = True, skip_backma
             if skip_mode:
                 continue
             para_counter += 1
+            is_h = len(cleaned) < 100 and not cleaned.endswith(".")
+            is_c = bool(FIGURE_CAPTION_RE.match(cleaned))
             paragraphs.append(
                 {
                     "id": f"P{para_counter:04d}",
                     "page": idx + 1,
                     "section": "Body",
-                    "isHeading": len(cleaned) < 100 and not cleaned.endswith("."),
-                    "isCaption": bool(FIGURE_CAPTION_RE.match(cleaned)),
-                    "figureLabel": FIGURE_CAPTION_RE.match(cleaned).group(1) if FIGURE_CAPTION_RE.match(cleaned) else None,
+                    "column": "full",
+                    "bandIndex": 0,
+                    "blockRole": "heading-1" if is_h else ("caption" if is_c else "body"),
+                    "fontScale": 1.0,
+                    "isBold": is_h,
+                    "isHeading": is_h,
+                    "isCaption": is_c,
+                    "figureLabel": FIGURE_CAPTION_RE.match(cleaned).group(1) if is_c else None,
                     "text": cleaned,
                 }
             )
+    page_layouts = [
+        {"page": i + 1, "columnCount": 1, "layoutType": "single-column", "gutterX": None, "bandCount": 1}
+        for i in range(len(reader.pages))
+    ]
+    layout_profile = {
+        "layoutType": "single-column",
+        "layoutLabel": "单栏排版",
+        "pageCount": len(reader.pages),
+        "twoColumnPages": 0,
+        "singleColumnPages": len(reader.pages),
+        "pageLayouts": page_layouts,
+    }
     return {
         "ok": True,
         "parser": "pypdf",
@@ -1089,9 +1264,18 @@ def _parse_pdf_fallback_pypdf(pdf_path: str, skip_refs: bool = True, skip_backma
         "pageCount": len(reader.pages),
         "paragraphCount": len(paragraphs),
         "totalChars": sum(len(p["text"]) for p in paragraphs),
+        "layoutProfile": layout_profile,
         "paragraphs": paragraphs,
         "figures": [],
         "skippedSections": skipped_sections,
+        "extractionReport": {
+            "layoutType": "single-column",
+            "layoutLabel": "单栏排版",
+            "cleanParagraphs": len(paragraphs),
+            "cleanChars": sum(len(p["text"]) for p in paragraphs),
+            "mainFigures": 0,
+            "extendedFigures": 0,
+        },
     }
 
 

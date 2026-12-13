@@ -111,10 +111,65 @@ test("Holistic batching keeps normal paper in 1 single pass and parses [Pxxxx] t
   assert.equal(parsed.get("P0003"), "第二段完整逐字译文。");
 });
 
-test("Main Figure is placed right next to the first discussing prose paragraph rather than dumped at the end", () => {
+test("Default preserveOriginalLayout mirrors page sheets, full-width/two-column bands, and keeps figures in original positions", () => {
+  const html = AG.HtmlRenderer.renderTranslatedHtml({
+    title: "Mirrored Layout Nature Paper",
+    meta: { parentItemKey: "ITEM02", model: "gemini-4-neon-high" },
+    layoutProfile: {
+      layoutType: "two-column-mixed",
+      layoutLabel: "双栏为主混合排版（双栏 1 页 / 单栏 1 页）",
+      pageCount: 2,
+      twoColumnPages: 1,
+      singleColumnPages: 1,
+      pageLayouts: [
+        { page: 1, columnCount: 2, layoutType: "two-column" },
+        { page: 2, columnCount: 1, layoutType: "single-column" },
+      ],
+    },
+    paragraphs: [
+      { id: "P0001", page: 1, column: "full", bandIndex: 0, blockRole: "title", en: "Title", zh: "论文标题" },
+      { id: "P0002", page: 1, column: "left", bandIndex: 1, blockRole: "body", en: "Pupil size tracked sleep substates closely (Fig. 1a).", zh: "左栏：瞳孔大小紧密追踪睡眠亚状态（Fig. 1a）。" },
+      { id: "P0003", page: 1, column: "right", bandIndex: 1, blockRole: "body", en: "Right column analyzes hippocampal ripples in detail.", zh: "右栏：接下来我们详细分析了海马尖波涟漪。" },
+      { id: "P0004", page: 2, column: "full", bandIndex: 0, blockRole: "caption", isCaption: true, figureLabel: "Fig. 1", en: "Fig. 1 | Pupil dynamics during sleep.", zh: "Fig. 1 | 睡眠期间的瞳孔动态。" },
+    ],
+    figures: [
+      {
+        id: "FIG_01",
+        label: "Fig. 1",
+        isMainFigure: true,
+        column: "full",
+        bandIndex: 0,
+        page: 2,
+        captionPage: 2,
+        captionParagraphId: "P0004",
+        afterParagraphId: "P0004",
+        dataUri: "data:image/png;base64,iVBORw0KGgo=",
+      },
+    ],
+  });
+
+  // Verify original-layout mirror structure and toggle button
+  assert.ok(html.includes('class="ag-mirror-mode"'));
+  assert.ok(html.includes('id="ag-layout-toggle"'));
+  assert.ok(html.includes("原文排版：双栏为主混合排版（双栏 1 页 / 单栏 1 页）"));
+  assert.ok(html.includes('id="page-1"'));
+  assert.ok(html.includes('id="page-2"'));
+  assert.ok(html.includes('class="ag-band ag-band-2col"'));
+  assert.ok(html.includes('<div class="ag-col ag-col-left">'));
+  assert.ok(html.includes('<div class="ag-col ag-col-right">'));
+
+  // Verify Fig. 1 stays on its exact original page 2 (NOT relocated into page 1 prose!)
+  const idxPage2 = html.indexOf('id="page-2"');
+  const idxFigPlate = html.indexOf('id="fig-fig_01"');
+  const idxRightCol = html.indexOf("右栏：接下来我们详细分析了海马尖波涟漪");
+  assert.ok(idxRightCol > 0 && idxPage2 > idxRightCol && idxFigPlate > idxPage2, "Fig. 1 must remain on its original page 2 in mirrored layout mode");
+});
+
+test("Optional preserveOriginalLayout=false enables flow mode with near-prose Main Figure placement", () => {
   const html = AG.HtmlRenderer.renderTranslatedHtml({
     title: "Near-Prose Figure Placement Test",
-    meta: { parentItemKey: "ITEM02", model: "gemini-4-neon-high" },
+    meta: { parentItemKey: "ITEM03", model: "gemini-4-neon-high" },
+    preserveOriginalLayout: false,
     paragraphs: [
       { id: "P0001", page: 1, isHeading: true, en: "Results", zh: "结果" },
       { id: "P0002", page: 1, en: "Pupil size tracked sleep substates closely (Fig. 1a).", zh: "瞳孔大小紧密追踪睡眠亚状态（Fig. 1a）。" },
@@ -137,8 +192,7 @@ test("Main Figure is placed right next to the first discussing prose paragraph r
   const idxDiscuss = html.indexOf("瞳孔大小紧密追踪睡眠亚状态");
   const idxFigPlate = html.indexOf('id="fig-fig_01"');
   const idxNextPara = html.indexOf("接下来我们详细分析了海马尖波涟漪");
-  assert.ok(idxDiscuss > 0 && idxFigPlate > idxDiscuss && idxFigPlate < idxNextPara, "Main Fig. 1 must appear immediately after P0002 and before P0003");
-  // Caption must be bundled with Fig. 1 and NOT duplicated inside visible article body
+  assert.ok(idxDiscuss > 0 && idxFigPlate > idxDiscuss && idxFigPlate < idxNextPara, "In flow mode, Main Fig. 1 appears immediately after P0002 and before P0003");
   const articleBody = html.slice(html.indexOf('<article id="ag-body">'), html.indexOf("</article>"));
   const capMatches = articleBody.match(/睡眠期间的瞳孔动态/g) || [];
   assert.equal(capMatches.length, 1);

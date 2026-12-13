@@ -162,11 +162,12 @@
     return headings.length > 0 ? headings.join("\n") : "(Single continuous document)";
   }
 
-  function buildBatchPrompt({ batch, batchIndex, totalBatches, title, outline, presetPrompt, glossaryHint, prevContextPairs }) {
+  function buildBatchPrompt({ batch, batchIndex, totalBatches, title, outline, layoutLabel, presetPrompt, glossaryHint, prevContextPairs }) {
     const formattedParas = batch
       .map((p) => {
         const tag = p.isHeading ? "HEADING" : p.isCaption ? "CAPTION" : "PARA";
-        return `[${p.id}|${tag}|p.${p.page}]\n${p.text}`;
+        const colTag = p.column && p.column !== "full" ? `|${p.column}` : "";
+        return `[${p.id}|${tag}|p.${p.page}${colTag}]\n${p.text}`;
       })
       .join("\n\n");
 
@@ -186,13 +187,14 @@
 
     const userParts = [
       `论文标题：${title}`,
+      layoutLabel ? `已自动识别的原文排版方式：${layoutLabel}（系统将在译文 HTML 中保持原文分栏与图表原位，请严格按 [Pxxxx] 逐段忠实翻译，不要打乱、合并或重排段落顺序）。` : "",
       totalBatches > 1
         ? `当前为超长论文的宏观连贯译段第 ${batchIndex + 1}/${totalBatches} 部分（请严格结合全文大纲、前文衔接语境与已确立术语表保持全文风格与译名 100% 统一）。`
         : "以下为整篇论文清洗核验后的完整正文，请通读全文后一次性从头到尾逐段精确翻译，保持全文术语与语境完全连贯。",
       "",
       "【全文章节大纲】",
       outline,
-    ];
+    ].filter((x, idx) => idx === 0 || x !== "" || idx === 3);
 
     if (glossaryHint) {
       userParts.push("", "【前文已确立术语表（全文必须保持译名一致）】", glossaryHint);
@@ -435,14 +437,16 @@
     try {
       let extracted = options.extracted;
       if (!extracted) {
-        updateProgress("1/4 正在提取正文并自动过滤图内文字、页眉、脚注与乱码符号...");
+        updateProgress("1/5 正在自动识别原文排版方式（单/双栏、分带与图表位置）并提取清洗正文...");
         extracted = await extractPaperForReview(item, options);
       } else {
-        updateProgress("1/4 已载入核验通过的待翻译文段...");
+        updateProgress("1/5 已载入排版识别与核验通过的待翻译文段...");
       }
 
       const { parentItem, pdfAttachment, paperKey, pdfKey, pdfLabel, cacheDir, paperTitle, attachBaseName, preset, parsed } = extracted;
       const rep = parsed.extractionReport || {};
+      const layoutProfile = parsed.layoutProfile || null;
+      const layoutLabel = (layoutProfile && layoutProfile.layoutLabel) || rep.layoutLabel || "单栏排版";
       const cleanedNotice =
         rep.removedFigureText || rep.removedHeaderFooter || rep.removedNoiseFragments
           ? `（已过滤图内文字 ${rep.removedFigureText || 0}、页眉脚注 ${rep.removedHeaderFooter || 0}、噪点 ${
@@ -454,7 +458,7 @@
       const outline = buildPaperOutline(parsed.paragraphs);
 
       updateProgress(
-        `2/4 清洗后共 ${parsed.paragraphs.length} 段正文与 ${parsed.figures.length} 张插图${cleanedNotice}，开始${
+        `2/5 已识别原文排版：${layoutLabel}；共 ${parsed.paragraphs.length} 段正文与 ${parsed.figures.length} 张插图${cleanedNotice}，开始${
           batches.length === 1 ? "整篇一次性" : ` ${batches.length} 段宏观连贯`
         }翻译...`
       );
@@ -468,7 +472,7 @@
       for (let bIdx = 0; bIdx < batches.length; bIdx++) {
         const batch = batches[bIdx];
         if (batches.length > 1) {
-          updateProgress(`2/4 正在翻译宏观段落组 ${bIdx + 1}/${batches.length}（携带全文大纲与衔接语境）...`);
+          updateProgress(`2/5 正在翻译宏观段落组 ${bIdx + 1}/${batches.length}（携带全文大纲与衔接语境）...`);
         }
         const { systemPrompt, prompt } = buildBatchPrompt({
           batch,
@@ -476,6 +480,7 @@
           totalBatches: batches.length,
           title: paperTitle,
           outline,
+          layoutLabel,
           presetPrompt: preset.prompt,
           glossaryHint,
           prevContextPairs,
@@ -500,7 +505,7 @@
         // Seamless missing-paragraph continuation if model truncated a huge single-pass response
         const missing = batch.filter((p) => !translatedMap.has(p.id));
         if (missing.length > 0 && missing.length < batch.length) {
-          updateProgress(`2/4 正在自动补全余下 ${missing.length} 段（保持无缝语境衔接）...`);
+          updateProgress(`2/5 正在自动补全余下 ${missing.length} 段（保持无缝语境衔接）...`);
           const doneTail = batch
             .filter((p) => translatedMap.has(p.id))
             .slice(-3)
@@ -511,6 +516,7 @@
             totalBatches: batches.length,
             title: paperTitle,
             outline,
+            layoutLabel,
             presetPrompt: preset.prompt,
             glossaryHint: glossaryHint || extractGlossarySnippet(doneTail),
             prevContextPairs: doneTail,
@@ -539,11 +545,16 @@
         }
       }
 
-      // Build complete aligned paragraphs
+      // Build complete aligned paragraphs (carrying exact original PDF layout geometry)
       let alignedParagraphs = parsed.paragraphs.map((p) => ({
         id: p.id,
         page: p.page,
         section: p.section,
+        column: p.column || "full",
+        bandIndex: Number.isFinite(Number(p.bandIndex)) ? Number(p.bandIndex) : 0,
+        blockRole: p.blockRole || (p.isHeading ? "heading-1" : p.isCaption ? "caption" : "body"),
+        fontScale: p.fontScale || 1.0,
+        isBold: Boolean(p.isBold),
         isHeading: Boolean(p.isHeading),
         isCaption: Boolean(p.isCaption),
         figureLabel: p.figureLabel || null,
@@ -605,6 +616,7 @@
                 totalBatches: 1,
                 title: paperTitle,
                 outline,
+                layoutLabel,
                 presetPrompt:
                   preset.prompt +
                   "\n\n【强制完整性修复指令】以下段落是经过断句合并与完整性复检后需要修复的分段。请严格逐字完整翻译每一段，确保每段首尾句子语义完整、括号成对闭合、绝不截断句子或遗漏末尾成分。",
@@ -694,6 +706,8 @@
         model: usedModel,
         translatedAt,
         pageCount: parsed.pageCount,
+        layoutProfile,
+        preserveOriginalLayout: settings.preserveOriginalLayout !== false,
         skippedSections: parsed.skippedSections || [],
         paragraphs: alignedParagraphs,
         figures: parsed.figures || [], // disk paths only -> minimal memory
@@ -712,6 +726,8 @@
           providerId: usedProvider,
           translatedAt: new Date(translatedAt).toLocaleString(),
         },
+        layoutProfile,
+        preserveOriginalLayout: settings.preserveOriginalLayout !== false,
         paragraphs: alignedParagraphs,
         figures: figuresForHtml,
         postSummary,

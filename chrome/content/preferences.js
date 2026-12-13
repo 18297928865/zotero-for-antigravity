@@ -111,8 +111,11 @@ var ZoteroAntigravityPrefs = (function () {
     // 4. Performance & memory
     $("ag-max-ram-papers").value = String(s.maxCachedPapersInRam || 2);
     $("ag-figure-dpi").value = String(s.figureDpi || 150);
-    $("ag-max-chunk-chars").value = String(s.maxChunkChars || 36000);
+    $("ag-max-chunk-chars").value = String(s.maxChunkChars || 95000);
     $("ag-python-path").value = s.pythonPath || "";
+    if ($("ag-preserve-original-layout")) {
+      $("ag-preserve-original-layout").checked = s.preserveOriginalLayout !== false;
+    }
     updateRamStats();
   }
 
@@ -356,12 +359,15 @@ var ZoteroAntigravityPrefs = (function () {
       const s = AG.Config.loadSettings();
       s.maxCachedPapersInRam = Math.max(1, Math.min(8, Number($("ag-max-ram-papers").value || 2)));
       s.figureDpi = Math.max(96, Math.min(300, Number($("ag-figure-dpi").value || 150)));
-      s.maxChunkChars = Math.max(10000, Math.min(120000, Number($("ag-max-chunk-chars").value || 36000)));
+      s.maxChunkChars = Math.max(10000, Math.min(200000, Number($("ag-max-chunk-chars").value || 95000)));
       s.pythonPath = $("ag-python-path").value.trim();
+      if ($("ag-preserve-original-layout")) {
+        s.preserveOriginalLayout = $("ag-preserve-original-layout").checked;
+      }
       AG.Config.saveSettings(s);
       AG.Bridge.resetCache();
       updateRamStats();
-      $("ag-model-check-status").textContent = "已保存性能、内存与路径设置。";
+      $("ag-model-check-status").textContent = "已保存性能、排版、内存与路径设置。";
     });
 
     $("ag-btn-clear-ram").addEventListener("click", () => {

@@ -265,6 +265,76 @@ class TestAntigravityBridge(unittest.TestCase):
             ]
             self.assertEqual(len(merged_hits), 1, f"Expected 1 fully stitched paragraph, got: {[p['text'] for p in paras]}")
 
+            # Verify automatic layout recognition detected Page 1 as two-column with full-width header band + 2-column body band
+            lp = res.get("layoutProfile") or {}
+            self.assertEqual(lp.get("twoColumnPages"), 1)
+            self.assertEqual(lp.get("singleColumnPages"), 1)
+            self.assertIn(lp.get("layoutType"), ("two-column-mixed", "single-column-mixed"))
+
+    def test_layout_recognition_single_vs_two_column_bands(self):
+        import pymupdf as fitz
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) Pure single-column manuscript
+            single_pdf = Path(tmpdir) / "single_col.pdf"
+            doc1 = fitz.open()
+            for i in range(2):
+                pg = doc1.new_page(width=595, height=842)
+                pg.insert_textbox(
+                    fitz.Rect(65, 80, 530, 180),
+                    f"Single column heading {i + 1}\nThis is a wide single-column manuscript paragraph spanning the entire page width cleanly.",
+                    fontsize=11,
+                )
+                pg.insert_textbox(
+                    fitz.Rect(65, 220, 530, 340),
+                    f"Second single-column paragraph on page {i + 1} with complete sentences and experimental details.",
+                    fontsize=11,
+                )
+            doc1.save(str(single_pdf))
+            doc1.close()
+
+            res1 = run_bridge({"action": "parse-pdf", "pdfPath": str(single_pdf), "outputDir": str(Path(tmpdir) / "o1"), "extractFigures": False})
+            self.assertTrue(res1["ok"], res1)
+            self.assertEqual(res1["layoutProfile"]["layoutType"], "single-column")
+            self.assertEqual(res1["layoutProfile"]["twoColumnPages"], 0)
+            self.assertTrue(all(p["column"] == "full" for p in res1["paragraphs"]))
+
+            # 2) Pure two-column paper with full-width title band + two-column body band + full-width bottom band
+            two_pdf = Path(tmpdir) / "two_col_bands.pdf"
+            doc2 = fitz.open()
+            pg = doc2.new_page(width=595, height=842)
+            pg.insert_textbox(fitz.Rect(50, 50, 545, 110), "A Two-Column Banded Journal Paper Title", fontsize=16)
+            pg.insert_textbox(fitz.Rect(50, 140, 280, 320), "Left column upper paragraph describing the experimental setup in full detail.", fontsize=10)
+            pg.insert_textbox(fitz.Rect(315, 140, 545, 320), "Right column upper paragraph reporting quantitative measurements in detail.", fontsize=10)
+            pg.insert_textbox(fitz.Rect(50, 380, 545, 460), "Full-width summary callout spanning across both columns in the middle of the page.", fontsize=10)
+            pg.insert_textbox(fitz.Rect(50, 500, 280, 660), "Left column lower paragraph after the full-width middle band.", fontsize=10)
+            pg.insert_textbox(fitz.Rect(315, 500, 545, 660), "Right column lower paragraph concluding the two-column page.", fontsize=10)
+            doc2.save(str(two_pdf))
+            doc2.close()
+
+            res2 = run_bridge({"action": "parse-pdf", "pdfPath": str(two_pdf), "outputDir": str(Path(tmpdir) / "o2"), "extractFigures": False})
+            self.assertTrue(res2["ok"], res2)
+            self.assertEqual(res2["layoutProfile"]["layoutType"], "two-column")
+            self.assertEqual(res2["layoutProfile"]["twoColumnPages"], 1)
+            cols = {p["text"][:20]: (p["column"], p["bandIndex"]) for p in res2["paragraphs"]}
+            title_band = next(p["bandIndex"] for p in res2["paragraphs"] if "Two-Column Banded" in p["text"])
+            left_upper = next(p for p in res2["paragraphs"] if "Left column upper" in p["text"])
+            right_upper = next(p for p in res2["paragraphs"] if "Right column upper" in p["text"])
+            mid_full = next(p for p in res2["paragraphs"] if "Full-width summary" in p["text"])
+            left_lower = next(p for p in res2["paragraphs"] if "Left column lower" in p["text"])
+            right_lower = next(p for p in res2["paragraphs"] if "Right column lower" in p["text"])
+
+            self.assertEqual(left_upper["column"], "left")
+            self.assertEqual(right_upper["column"], "right")
+            self.assertEqual(left_upper["bandIndex"], right_upper["bandIndex"])
+            self.assertGreater(left_upper["bandIndex"], title_band)
+            self.assertEqual(mid_full["column"], "full")
+            self.assertGreater(mid_full["bandIndex"], left_upper["bandIndex"])
+            self.assertEqual(left_lower["column"], "left")
+            self.assertEqual(right_lower["column"], "right")
+            self.assertEqual(left_lower["bandIndex"], right_lower["bandIndex"])
+            self.assertGreater(left_lower["bandIndex"], mid_full["bandIndex"])
+
 
 if __name__ == "__main__":
     unittest.main()
