@@ -1275,6 +1275,122 @@ def _collect_graphic_rects(page: Any, fitz_mod: Any) -> list[Any]:
     return final_rects
 
 
+def _refine_figure_crop_and_masks(
+    page: Any,
+    raw_clip_rect: Any,
+    caption_cont_bboxes: list[tuple[float, float, float, float]],
+    fitz_mod: Any,
+) -> tuple[Any, list[Any]]:
+    """3-stage publication-grade figure crop refinement:
+    1) Expand crop box to capture adjacent figure-annotation text (panel letters a/b/c, axis titles, blot lanes)
+       so vector figures in Nature/Cell/Science never lose outer labels.
+    2) Apply edge-safe padding clamped strictly before surrounding body text, captions, and margin watermarks.
+    3) Return exact per-line white-out masks for L-shaped/cutout caption lines sitting inside a rectangular figure box.
+    """
+    pw, ph = page.rect.width, page.rect.height
+    work_rect = fitz_mod.Rect(raw_clip_rect)
+    non_fig_lines: list[Any] = []
+    fig_label_rects: list[Any] = []
+
+    raw_dict = page.get_text("dict", flags=fitz_mod.TEXT_DEHYPHENATE | fitz_mod.TEXT_PRESERVE_WHITESPACE)
+    for blk in raw_dict.get("blocks", []):
+        if blk.get("type") != 0:
+            continue
+        bbox = tuple(blk["bbox"])
+        lines = blk.get("lines", [])
+        lines_text = ["".join(s.get("text", "") for s in ln.get("spans", [])) for ln in lines]
+        full_text = _normalize_text("\n".join(lines_text))
+        if not full_text:
+            continue
+
+        is_bold = any(int(s.get("flags", 0)) & 16 for ln in lines for s in ln.get("spans", []))
+        is_cap, _ = _is_figure_caption_block(full_text, is_bold)
+        is_cap_cont = any(
+            abs(bbox[0] - cb[0]) <= 3.0 and abs(bbox[1] - cb[1]) <= 3.0 and abs(bbox[2] - cb[2]) <= 3.0
+            for cb in caption_cont_bboxes
+        )
+        is_chrome = (
+            bool(HEADER_FOOTER_LINE_RE.match(full_text))
+            or bool(FOOTNOTE_AFFILIATION_RE.match(full_text))
+            or _is_vertical_margin_watermark(bbox, pw, ph)
+            or ((bbox[3] <= ph * 0.07 or bbox[1] >= ph * 0.93) and len(full_text) < 180)
+        )
+        words = full_text.split()
+        is_prose = (len(full_text) >= 65 and len(words) >= 10) or bool(SECTION_HEADING_RE.match(full_text))
+
+        if is_cap or is_cap_cont or is_chrome or is_prose:
+            for ln in lines:
+                lb = fitz_mod.Rect(ln["bbox"])
+                if not lb.is_empty:
+                    non_fig_lines.append(lb)
+        else:
+            # Candidate figure annotation text (panel letters, axis titles, blot lane headers, legends)
+            br = fitz_mod.Rect(bbox)
+            if br.width < pw * 0.65 and br.height < ph * 0.35:
+                fig_label_rects.append(br)
+
+    # Stage 1: Expand work_rect to absorb nearby outer figure labels (panel letters, axis labels, blot headers)
+    for _pass in range(2):
+        expanded_any = False
+        probe = fitz_mod.Rect(
+            max(0.0, work_rect.x0 - 30.0),
+            max(0.0, work_rect.y0 - 24.0),
+            min(pw, work_rect.x1 + 30.0),
+            min(ph, work_rect.y1 + 24.0),
+        )
+        for lr in fig_label_rects:
+            if work_rect.contains(lr) or not probe.intersects(lr):
+                continue
+            cand = work_rect | lr
+            # Reject expansion if it would pull in a NEW non-figure text line
+            new_intrusion = any(cand.intersects(nf) and not work_rect.intersects(nf) for nf in non_fig_lines)
+            if not new_intrusion:
+                work_rect = cand
+                expanded_any = True
+        if not expanded_any:
+            break
+
+    # Stage 2: Edge-safe padding clamped strictly before adjacent non-figure text lines & margin watermarks
+    pad = 3.5
+    padded = fitz_mod.Rect(
+        max(0.0, work_rect.x0 - pad),
+        max(0.0, work_rect.y0 - pad),
+        min(pw, work_rect.x1 + pad),
+        min(ph, work_rect.y1 + pad),
+    )
+
+    for nf in non_fig_lines:
+        if not padded.intersects(nf):
+            continue
+        # Only clamp if this non-figure line sits strictly outside work_rect on one edge
+        v_ov = min(work_rect.y1, nf.y1) - max(work_rect.y0, nf.y0)
+        h_ov = min(work_rect.x1, nf.x1) - max(work_rect.x0, nf.x0)
+        if v_ov > 0 and nf.x0 >= work_rect.x1 - 1.5:
+            padded.x1 = min(padded.x1, max(work_rect.x1, nf.x0 - 1.5))
+        elif v_ov > 0 and nf.x1 <= work_rect.x0 + 1.5:
+            padded.x0 = max(padded.x0, min(work_rect.x0, nf.x1 + 1.5))
+        elif h_ov > 0 and nf.y0 >= work_rect.y1 - 1.5:
+            padded.y1 = min(padded.y1, max(work_rect.y1, nf.y0 - 1.5))
+        elif h_ov > 0 and nf.y1 <= work_rect.y0 + 1.5:
+            padded.y0 = max(padded.y0, min(work_rect.y0, nf.y1 + 1.5))
+
+    # Stage 3: Collect exact non-figure lines still intersecting interior (e.g., L-shaped cutout caption lines)
+    mask_rects: list[Any] = []
+    for nf in non_fig_lines:
+        inter = padded & nf
+        if not inter.is_empty and inter.width >= 2.0 and inter.height >= 2.0:
+            mask_rects.append(
+                fitz_mod.Rect(
+                    max(padded.x0, nf.x0 - 1.5),
+                    max(padded.y0, nf.y0 - 1.5),
+                    min(padded.x1, nf.x1 + 1.5),
+                    min(padded.y1, nf.y1 + 1.5),
+                )
+            )
+
+    return (padded, mask_rects)
+
+
 def _crop_and_save_figure(
     page: Any,
     clip_rect: Any,
@@ -1282,8 +1398,9 @@ def _crop_and_save_figure(
     dpi: int = 150,
     max_width: int = 1280,
     fitz_mod: Any = None,
+    mask_rects: list[Any] | None = None,
 ) -> tuple[int, int] | None:
-    """Render a verified figure region cleanly with memory-safe bounds."""
+    """Render a verified figure region cleanly with memory-safe bounds and optional cutout text masking."""
     scale = dpi / 72.0
     if clip_rect.width * scale > max_width:
         scale = max_width / max(clip_rect.width, 1.0)
@@ -1294,12 +1411,24 @@ def _crop_and_save_figure(
         if pix.width < 40 or pix.height < 40:
             return None
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        # Prefer WebP via Pillow for 40-70% smaller footprint if available, else PNG
-        if out_path.suffix.lower() == ".webp" and importlib.util.find_spec("PIL") is not None:
-            from PIL import Image
+        has_pil = importlib.util.find_spec("PIL") is not None
+        if has_pil and (out_path.suffix.lower() == ".webp" or mask_rects):
+            from PIL import Image, ImageDraw
 
             img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            img.save(str(out_path), format="WEBP", quality=82, method=4)
+            if mask_rects:
+                draw = ImageDraw.Draw(img)
+                for mr in mask_rects:
+                    mx0 = max(0, int((mr.x0 - clip_rect.x0) * scale))
+                    my0 = max(0, int((mr.y0 - clip_rect.y0) * scale))
+                    mx1 = min(img.width, int((mr.x1 - clip_rect.x0) * scale) + 1)
+                    my1 = min(img.height, int((mr.y1 - clip_rect.y0) * scale) + 1)
+                    if mx1 > mx0 and my1 > my0:
+                        draw.rectangle([mx0, my0, mx1, my1], fill=(255, 255, 255))
+            if out_path.suffix.lower() == ".webp":
+                img.save(str(out_path), format="WEBP", quality=85, method=4)
+            else:
+                img.save(str(out_path), format="PNG")
             w, h = img.size
             img.close()
             return (w, h)
@@ -1760,29 +1889,30 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                         target_page = page
                         target_page_num = page_num
                         clip_rect = None
+                        mask_rects: list[Any] = []
 
                         if candidate_rects:
-                            clip_rect = fitz.Rect(candidate_rects[0])
+                            raw_union = fitz.Rect(candidate_rects[0])
                             for r in candidate_rects[1:]:
-                                clip_rect |= r
-                            is_strictly_above = clip_rect.y1 <= cap_rect.y0 + 18.0
-                            clip_rect = fitz.Rect(
-                                max(0, clip_rect.x0 - 10),
-                                max(0, clip_rect.y0 - 10),
-                                min(pw, clip_rect.x1 + 10),
-                                min(ph, min(clip_rect.y1 + 8, cap_rect.y0 - 2) if is_strictly_above else clip_rect.y1 + 8),
+                                raw_union |= r
+                            cap_cont_bboxes = [ordered_blocks[ci]["bbox"] for ci in caption_cont_indices.keys()]
+                            clip_rect, mask_rects = _refine_figure_crop_and_masks(
+                                target_page,
+                                raw_union,
+                                cap_cont_bboxes,
+                                fitz,
                             )
                         elif prev_page_index == page_idx - 1 and prev_page_graphics and prev_page_text_len < 650:
                             target_page = doc[prev_page_index]
                             target_page_num = prev_page_index + 1
-                            clip_rect = fitz.Rect(prev_page_graphics[0])
+                            raw_union = fitz.Rect(prev_page_graphics[0])
                             for r in prev_page_graphics[1:]:
-                                clip_rect |= r
-                            clip_rect = fitz.Rect(
-                                max(0, clip_rect.x0 - 12),
-                                max(0, clip_rect.y0 - 12),
-                                min(target_page.rect.width, clip_rect.x1 + 12),
-                                min(target_page.rect.height, clip_rect.y1 + 12),
+                                raw_union |= r
+                            clip_rect, mask_rects = _refine_figure_crop_and_masks(
+                                target_page,
+                                raw_union,
+                                [],
+                                fitz,
                             )
 
                         if clip_rect is not None and clip_rect.width >= 60 and clip_rect.height >= 50:
@@ -1796,6 +1926,7 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                                 dpi=figure_dpi,
                                 max_width=1280,
                                 fitz_mod=fitz,
+                                mask_rects=mask_rects,
                             )
                             if dims:
                                 is_extended = bool(re.search(r"(?:Extended\s+Data|Supplementary|Supplemental)", fig_label, re.I))

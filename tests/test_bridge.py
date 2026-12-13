@@ -578,6 +578,69 @@ class TestAntigravityBridge(unittest.TestCase):
             # Verify Fig. 3's split 2-block caption was stitched intact
             self.assertIn("HAF-1 modulates UPRmt signaling by slowing mitochondrial import", joined)
 
+    def test_figure_crop_captures_outer_panel_labels_and_masks_cutout_caption(self):
+        """Verify 3-stage cropper expands for outer panel/axis labels, avoids margin watermark bleed,
+        and cleanly white-masks cutout caption lines inside L-shaped figure boxes."""
+        import pymupdf as fitz
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_path = Path(tmpdir) / "crop_integrity.pdf"
+            doc = fitz.open()
+            pg = doc.new_page(width=594, height=756)
+
+            # Vector plot graphic at [110, 120, 550, 420]
+            sh = pg.new_shape()
+            sh.draw_rect(fitz.Rect(110, 120, 550, 420))
+            for k in range(5):
+                sh.draw_line((140 + k * 80, 390), (140 + k * 80, 160))
+            sh.finish(color=(0.1, 0.2, 0.7), width=2)
+            sh.commit()
+
+            # Outer panel letter "A" (16pt left of graphic) and x-axis label (12pt below top-left) — MUST be included!
+            pg.insert_text((92, 132), "A", fontsize=12)
+            pg.insert_text((82, 260), "RFU", fontsize=9)
+
+            # Right-margin vertical watermark 6pt right of graphic — MUST NOT bleed into crop!
+            pg.insert_text((560, 380), "Downloaded from https://www.science.org on Dec 13", fontsize=9, rotate=90)
+
+            # Cutout caption inside bottom-left of graphic bbox [110..240, 360..415] — MUST be masked to white!
+            pg.insert_textbox(
+                fitz.Rect(112, 360, 235, 415),
+                "Fig. 1. Cutout caption inside bottom-left of graphic.",
+                fontsize=9,
+            )
+            doc.save(str(pdf_path))
+            doc.close()
+
+            res = run_bridge(
+                {
+                    "action": "parse-pdf",
+                    "pdfPath": str(pdf_path),
+                    "outputDir": str(Path(tmpdir) / "out_crop"),
+                    "extractFigures": True,
+                }
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(len(res["figures"]), 1)
+            fig = res["figures"][0]
+            img_path = Path(fig["imagePath"])
+            self.assertTrue(img_path.is_file())
+
+            # Width must be wider than raw 440pt*150/72=916px because outer "A"/"RFU" at x=82 were captured!
+            with Image.open(img_path) as im:
+                w, h = im.size
+                self.assertGreater(w, 930, f"Expected outer label expansion (w > 930), got {w}x{h}")
+                # Check the cutout caption area inside bottom-left is clean white (mean RGB > 250)
+                # Raw graphic x0 expanded to ~79; caption text starts around x=112..220, y=365..395
+                scale = w / (553.5 - 78.5)
+                cx = int((145 - 78.5) * scale)
+                cy = int((372 - 116.5) * scale)
+                patch = im.crop((max(0, cx - 10), max(0, cy - 6), min(w, cx + 10), min(h, cy + 6)))
+                pixels = list(patch.getdata())
+                avg_luma = sum((r + g + b) / 3.0 for r, g, b in pixels) / max(len(pixels), 1)
+                self.assertGreater(avg_luma, 248.0, f"Cutout caption area was not cleanly masked white (avg_luma={avg_luma:.1f})")
+
 
 if __name__ == "__main__":
     unittest.main()
