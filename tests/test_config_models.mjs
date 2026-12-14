@@ -305,3 +305,104 @@ test("NotesService.addImageNote passes a real Blob (with .type) and note.id to Z
   assert.equal(capturedImportArgs.parentItemID, 9001, "Embedded image parentItemID must be the Note ID, not parent paper ID");
   assert.ok(savedNoteHtml.includes('data-attachment-key="EMB_IMG_KEY"'));
 });
+
+test("v2.1.0 defaults include global rules sync, collection memory, free-flow option, and 20-turn Q&A memory", () => {
+  AG.Config.resetMemoryFallbackStore();
+  const s = AG.Config.loadSettings();
+  assert.equal(s.syncGlobalAntigravityRules, true);
+  assert.equal(s.freeFlowTranslationMode, false);
+  assert.equal(s.collectionMemoryEnabled, true);
+  assert.equal(s.customGlossary, "");
+  assert.equal(s.qaMemoryTurns, 20);
+});
+
+test("SidebarUI.buildQAConversationContext enforces default 20-turn window, custom length, 0=stateless, and recency budget", () => {
+  const agSidebar = loadModules(["chrome/content/modules/sidebar-ui.js"]);
+  const history = Array.from({ length: 25 }, (_, i) => ({
+    id: `qa_${i + 1}`,
+    question: `问题 ${i + 1}`,
+    answer: `回答内容 ${i + 1}`,
+    selectedText: i === 24 ? "ATFS-1 nuclear translocation" : "",
+    page: i === 24 ? 3 : null,
+  }));
+
+  // Default 20 turns -> keeps turns 6..25
+  const ctx20 = agSidebar.SidebarUI.buildQAConversationContext(history);
+  assert.equal(ctx20.includedTurns, 20);
+  assert.equal(ctx20.limit, 20);
+  assert.ok(!ctx20.text.includes("问题 5\n"));
+  assert.ok(ctx20.text.includes("问题 6"));
+  assert.ok(ctx20.text.includes("问题 25"));
+  assert.ok(ctx20.text.includes("ATFS-1 nuclear translocation"));
+
+  // Custom 5 turns -> keeps turns 21..25
+  const ctx5 = agSidebar.SidebarUI.buildQAConversationContext(history, 5);
+  assert.equal(ctx5.includedTurns, 5);
+  assert.ok(!ctx5.text.includes("问题 20"));
+  assert.ok(ctx5.text.includes("问题 21"));
+  assert.ok(ctx5.text.includes("问题 25"));
+
+  // 0 turns -> stateless
+  const ctx0 = agSidebar.SidebarUI.buildQAConversationContext(history, 0);
+  assert.equal(ctx0.includedTurns, 0);
+  assert.equal(ctx0.text, "");
+
+  // Tight char budget retains newest turns
+  const ctxSmall = agSidebar.SidebarUI.buildQAConversationContext(history, 20, 180);
+  assert.ok(ctxSmall.includedTurns >= 1 && ctxSmall.includedTurns < 20);
+  assert.ok(ctxSmall.text.includes("问题 25"));
+});
+
+test("Disk-backed Collection Memory persists domain glossary & recent papers across items with zero RAM overhead", async () => {
+  const disk = new Map();
+  const ctx = vm.createContext({
+    globalThis: undefined,
+    setTimeout,
+    clearTimeout,
+    PathUtils: { join: (...parts) => parts.join("/") },
+    IOUtils: {
+      makeDirectory: async () => {},
+      exists: async (p) => disk.has(p),
+      readUTF8: async (p) => disk.get(p),
+      writeUTF8: async (p, content) => {
+        disk.set(p, content);
+      },
+    },
+    Zotero: {
+      DataDirectory: { dir: "/mock/zotero" },
+      Collections: {
+        get: (id) => (id === 10 ? { key: "COL_MITO", name: "线粒体应激" } : null),
+      },
+    },
+  });
+  ctx.globalThis = ctx;
+  for (const rel of ["chrome/content/modules/config.js", "chrome/content/modules/memory-manager.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(ROOT, rel), "utf8"), ctx, { filename: rel });
+  }
+  const MM = ctx.ZoteroAntigravity.MemoryManager;
+
+  await MM.updateCollectionMemory("COL_MITO", {
+    collectionName: "线粒体应激",
+    paperKey: "PAPER_A",
+    paperTitle: "ATFS-1 regulates UPRmt",
+    shortSummary: "揭示线粒体导入效率决定 ATFS-1 入核。",
+    terms: [
+      { zh: "线粒体未折叠蛋白反应", en: "UPRmt" },
+      { zh: "导入效率", en: "import efficiency" },
+    ],
+  });
+
+  // Reading memory for another paper PAPER_B in the same collection gets glossary + PAPER_A background
+  const paperB = { key: "PAPER_B", getCollections: () => [10] };
+  const merged = await MM.loadMergedCollectionMemoryForItem(paperB);
+  assert.deepEqual(Array.from(merged.collectionNames), ["线粒体应激"]);
+  assert.ok(merged.glossaryText.includes("线粒体未折叠蛋白反应 (UPRmt)"));
+  assert.ok(merged.glossaryText.includes("导入效率 (import efficiency)"));
+  assert.ok(merged.recentPapersText.includes("ATFS-1 regulates UPRmt"));
+
+  // Reading memory for PAPER_A excludes itself from recentPapersText
+  const paperA = { key: "PAPER_A", getCollections: () => [10] };
+  const mergedA = await MM.loadMergedCollectionMemoryForItem(paperA);
+  assert.equal(mergedA.recentPapersText, "");
+  assert.equal(MM.getStats().hotAlignmentsInRam, 0);
+});

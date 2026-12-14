@@ -148,9 +148,45 @@
       </html:div>
     </html:section>
 
-    <!-- 4. Memory Optimization & System Paths -->
+    <!-- 4. Academic Rules Sync, Cross-Paper Collection Memory & Multi-Turn Q&A -->
     <html:section class="ag-card">
-      <html:h3>4. 低内存优化与系统路径</html:h3>
+      <html:h3>4. 学术翻译规则同步、跨文献记忆与多轮问答</html:h3>
+      <html:div class="ag-row">
+        <html:label class="ag-inline-chk">
+          <html:input type="checkbox" id="ag-sync-global-rules" />
+          <html:span>自动同步本机 Antigravity 全局翻译与批判性审稿规范（~/.gemini/config/rules/AGENTS.md，默认开启）</html:span>
+        </html:label>
+      </html:div>
+      <html:div class="ag-row ag-mt">
+        <html:label class="ag-inline-chk">
+          <html:input type="checkbox" id="ag-free-flow-mode" />
+          <html:span>自由长文直译模式（类 Word 无 [Pxxxx] 编号一气呵成自然翻译 + 本地按图注锚点自动回填双向对齐与原版排版）</html:span>
+        </html:label>
+      </html:div>
+      <html:div class="ag-row ag-mt">
+        <html:label class="ag-inline-chk">
+          <html:input type="checkbox" id="ag-collection-memory" />
+          <html:span>按 Zotero 文件夹自动沉淀跨文献术语表与近期文献背景（硬盘持久化、零常驻内存，默认开启）</html:span>
+        </html:label>
+      </html:div>
+      <html:div class="ag-grid-2 ag-mt">
+        <html:label class="ag-field">
+          <html:span>边栏 AI 问答连续对话记忆轮数（默认 20 轮；设为 0 表示单轮独立问答；支持 0–100）</html:span>
+          <html:input type="number" id="ag-qa-memory-turns" min="0" max="100" />
+        </html:label>
+      </html:div>
+      <html:label class="ag-field ag-mt">
+        <html:span>个人自定义强制术语与翻译风格偏好（每行一条，翻译与边栏问答均最高优先级生效）</html:span>
+        <html:textarea id="ag-custom-glossary" rows="4" placeholder="例如：\nimport efficiency => 导入效率\nUPRmt => 线粒体未折叠蛋白反应（UPRmt）\n保留关键基因名斜体，中文表述力求学术自然流畅"></html:textarea>
+      </html:label>
+      <html:div class="ag-row ag-mt">
+        <html:button type="button" id="ag-btn-save-memory" class="ag-btn ag-btn-primary">保存规则与记忆设置</html:button>
+      </html:div>
+    </html:section>
+
+    <!-- 5. Memory Optimization & System Paths -->
+    <html:section class="ag-card">
+      <html:h3>5. 低内存优化与系统路径</html:h3>
       <html:div class="ag-grid-2">
         <html:label class="ag-field">
           <html:span>内存热缓存最大文献数（建议 1-2，超出自动释放至磁盘）</html:span>

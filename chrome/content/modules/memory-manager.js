@@ -192,8 +192,10 @@
 
   async function saveChatHistory(paperKey, history) {
     syncLimitsFromSettings();
+    const s = NS.Config ? NS.Config.loadSettings() : {};
+    const maxStored = Math.max(60, Math.min(200, Number(s.qaMemoryTurns || 20) + 40));
     // Bound stored turns to avoid runaway growth; drop bulky base64 thumbnails (keep disk paths only)
-    const compact = (history || []).slice(-60).map((turn) => ({
+    const compact = (history || []).slice(-maxStored).map((turn) => ({
       id: turn.id,
       timestamp: turn.timestamp,
       question: turn.question,
@@ -271,6 +273,161 @@
     };
   }
 
+  /**
+   * Disk-backed per-Collection Domain Glossary & Paper Context Memory (zero resident RAM!).
+   * Stored under <ZoteroDataDir>/antigravity-cache/collections/<collectionKey>.json
+   */
+  async function getCollectionsCacheDir() {
+    const base = getBaseCacheDir();
+    if (!base) return null;
+    const dir = PathUtils.join(base, "collections");
+    await ensureDir(dir);
+    return dir;
+  }
+
+  async function loadCollectionMemory(collectionKey) {
+    if (!collectionKey) return null;
+    const dir = await getCollectionsCacheDir();
+    if (!dir) return null;
+    const safeKey = String(collectionKey).replace(/[^A-Za-z0-9_-]/g, "_");
+    return await readJsonFile(PathUtils.join(dir, `${safeKey}.json`));
+  }
+
+  async function updateCollectionMemory(collectionKey, { collectionName = "", paperKey = "", paperTitle = "", terms = [], shortSummary = "" } = {}) {
+    if (!collectionKey) return null;
+    const dir = await getCollectionsCacheDir();
+    if (!dir) return null;
+    const safeKey = String(collectionKey).replace(/[^A-Za-z0-9_-]/g, "_");
+    const filePath = PathUtils.join(dir, `${safeKey}.json`);
+    const existing = (await readJsonFile(filePath)) || {
+      collectionKey: safeKey,
+      collectionName: collectionName || "",
+      terms: {},
+      papers: [],
+      updatedAt: 0,
+    };
+
+    if (collectionName) existing.collectionName = collectionName;
+    if (!existing.terms || typeof existing.terms !== "object") existing.terms = {};
+
+    const now = Date.now();
+    for (const item of terms || []) {
+      if (!item || !item.en || !item.zh) continue;
+      const normEn = String(item.en).trim().toLowerCase();
+      if (normEn.length < 2 || normEn.length > 60) continue;
+      const prev = existing.terms[normEn];
+      existing.terms[normEn] = {
+        en: String(item.en).trim(),
+        zh: String(item.zh).trim(),
+        count: (prev ? Number(prev.count || 1) : 0) + 1,
+        updatedAt: now,
+      };
+    }
+
+    // Keep top 100 most frequent/recent terms to keep disk file tiny & prompts focused
+    const entries = Object.entries(existing.terms);
+    if (entries.length > 100) {
+      entries.sort((a, b) => (b[1].count - a[1].count) || (b[1].updatedAt - a[1].updatedAt));
+      existing.terms = Object.fromEntries(entries.slice(0, 100));
+    }
+
+    if (paperKey && paperTitle) {
+      const papers = Array.isArray(existing.papers) ? existing.papers.filter((p) => p.paperKey !== paperKey) : [];
+      papers.unshift({
+        paperKey,
+        title: String(paperTitle).slice(0, 160),
+        summary: String(shortSummary || "").slice(0, 260),
+        updatedAt: now,
+      });
+      existing.papers = papers.slice(0, 6);
+    }
+
+    existing.updatedAt = now;
+    await writeJsonFile(filePath, existing);
+    return existing;
+  }
+
+  function resolveItemCollections(parentItem) {
+    const out = [];
+    if (!parentItem || typeof parentItem.getCollections !== "function") return out;
+    try {
+      const colIds = parentItem.getCollections() || [];
+      for (const cid of colIds) {
+        const col = typeof Zotero !== "undefined" && Zotero.Collections && Zotero.Collections.get(cid);
+        if (col && col.key) {
+          out.push({ key: col.key, name: col.name || col.key });
+        }
+      }
+    } catch (_e) {
+      // ignore
+    }
+    return out;
+  }
+
+  async function loadMergedCollectionMemoryForItem(parentItem) {
+    const cols = resolveItemCollections(parentItem);
+    if (cols.length === 0) {
+      return { collectionNames: [], glossaryText: "", recentPapersText: "" };
+    }
+    const termMap = new Map();
+    const recentPapers = [];
+    const seenPapers = new Set(parentItem && parentItem.key ? [parentItem.key] : []);
+    const names = [];
+
+    for (const col of cols) {
+      const mem = await loadCollectionMemory(col.key);
+      if (!mem) continue;
+      names.push(mem.collectionName || col.name);
+      for (const [normEn, t] of Object.entries(mem.terms || {})) {
+        const prev = termMap.get(normEn);
+        if (!prev || t.count > prev.count || t.updatedAt > prev.updatedAt) {
+          termMap.set(normEn, t);
+        }
+      }
+      for (const p of mem.papers || []) {
+        if (p && p.paperKey && !seenPapers.has(p.paperKey)) {
+          seenPapers.add(p.paperKey);
+          recentPapers.push(p);
+        }
+      }
+    }
+
+    const sortedTerms = Array.from(termMap.values())
+      .sort((a, b) => (b.count - a.count) || (b.updatedAt - a.updatedAt))
+      .slice(0, 45);
+    const glossaryText = sortedTerms.map((t) => `${t.zh} (${t.en})`).join("；");
+    const recentPapersText = recentPapers
+      .slice(0, 4)
+      .map((p) => `- 《${p.title}》${p.summary ? "：" + p.summary : ""}`)
+      .join("\n");
+
+    return {
+      collectionNames: names,
+      glossaryText,
+      recentPapersText,
+    };
+  }
+
+  /**
+   * Read local Antigravity global translation rules (~/.gemini/config/rules/AGENTS.md) with zero subprocess overhead.
+   */
+  async function readGlobalAntigravityRules() {
+    if (typeof IOUtils === "undefined" || typeof PathUtils === "undefined") return "";
+    try {
+      let homeDir = "";
+      if (typeof Services !== "undefined" && Services.dirsvc && typeof Components !== "undefined" && Components.interfaces) {
+        homeDir = Services.dirsvc.get("Home", Components.interfaces.nsIFile).path;
+      }
+      if (!homeDir) return "";
+      const rulesPath = PathUtils.join(homeDir, ".gemini", "config", "rules", "AGENTS.md");
+      if (!(await IOUtils.exists(rulesPath))) return "";
+      const raw = await IOUtils.readUTF8(rulesPath);
+      return String(raw || "").trim().slice(0, 4200);
+    } catch (_e) {
+      return "";
+    }
+  }
+
   NS.MemoryManager = {
     BoundedLRU,
     makeCacheKey,
@@ -282,6 +439,11 @@
     hasAlignment,
     saveChatHistory,
     loadChatHistory,
+    loadCollectionMemory,
+    updateCollectionMemory,
+    resolveItemCollections,
+    loadMergedCollectionMemoryForItem,
+    readGlobalAntigravityRules,
     evictPaperFromRam,
     clearRamCaches,
     shutdown,

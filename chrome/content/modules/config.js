@@ -154,6 +154,11 @@
     maxChunkChars: 95000, // Whole paper in 1 single holistic pass for 99% of academic papers (zero fragmentation!)
     aiNativeVisionMode: true, // Send rendered PDF page images alongside text so multimodal AI verifies every line directly against original pages!
     preserveOriginalLayout: true, // Automatically detect & mirror the original PDF's layout (single/two/three-column & exact figure placement)
+    syncGlobalAntigravityRules: true, // Auto-sync local ~/.gemini/config/rules/AGENTS.md academic translation rules
+    freeFlowTranslationMode: false, // Optional Word-like tagless free-flow translation with automatic post-alignment
+    collectionMemoryEnabled: true, // Persist & share domain glossary + recent paper context across papers in the same Zotero Collection
+    customGlossary: "", // User-defined term translation overrides (one per line, e.g. "import efficiency => 导入效率")
+    qaMemoryTurns: 20, // Configurable multi-turn continuous Q&A memory length (default 20 turns, 0 = single-turn)
     autoAttachTranslation: true,
     providers: DEFAULT_PROVIDERS,
     presets: DEFAULT_PRESETS,

@@ -801,6 +801,11 @@
       const ab = alignment.articleBoundary || {};
       const trimTags = [];
       if (alignment.aiNativeVisionUsed) trimTags.push("AI 原页视觉对照");
+      if (alignment.freeFlowMode) trimTags.push("自由长文直译");
+      if (alignment.syncedGlobalRules) trimTags.push("已同步全局规则");
+      if (Array.isArray(alignment.collectionMemoryNames) && alignment.collectionMemoryNames.length > 0) {
+        trimTags.push(`文件夹记忆:${alignment.collectionMemoryNames[0]}`);
+      }
       if (ab.trimmedBeforeTitleCount > 0) trimTags.push(`已剔除标题前他文 ${ab.trimmedBeforeTitleCount} 段`);
       if (ab.trimmedAfterArticle) trimTags.push("已截断引用后他文");
       panel.appendChild(
@@ -936,8 +941,46 @@
   // TAB 2: Interactive AI Q&A + Single/Multi-Turn Note Synthesis
   // ===========================================================================
 
+  /**
+   * Build bounded multi-turn continuous conversation memory from disk-backed Q&A history.
+   * Keeps the most recent `maxTurns` turns (default 20, 0 = stateless) within `maxTotalChars`
+   * so long multi-turn discussions remain coherent while keeping prompt size & RAM bounded.
+   */
+  function buildQAConversationContext(history, maxTurns = 20, maxTotalChars = 24000) {
+    const parsedLimit = Number(maxTurns);
+    const limit = Number.isFinite(parsedLimit) ? Math.max(0, Math.min(100, Math.floor(parsedLimit))) : 20;
+    if (limit === 0 || !Array.isArray(history) || history.length === 0) {
+      return { text: "", includedTurns: 0, limit };
+    }
+    const recent = history.slice(-limit);
+    const chosen = [];
+    let usedChars = 0;
+
+    // Select from newest to oldest so the latest context is always preserved under budget
+    for (let i = recent.length - 1; i >= 0; i--) {
+      const turn = recent[i] || {};
+      const q = String(turn.question || "").trim().slice(0, 600);
+      const a = String(turn.answer || "").trim().slice(0, 1400);
+      if (!q && !a) continue;
+      const quotePart = turn.selectedText
+        ? `\n引用原文${turn.page ? ` (p.${turn.page})` : ""}：${String(turn.selectedText).trim().slice(0, 220)}`
+        : "";
+      const block = `Q：${q}${quotePart}\nA：${a}`;
+      if (chosen.length > 0 && usedChars + block.length + 20 > maxTotalChars) {
+        break;
+      }
+      chosen.push(block);
+      usedChars += block.length + 20;
+    }
+
+    chosen.reverse();
+    const formatted = chosen.map((blk, idx) => `[第 ${idx + 1} 轮]\n${blk}`).join("\n\n");
+    return { text: formatted, includedTurns: chosen.length, limit };
+  }
+
   async function renderQATab(doc, panel, parentItem) {
     const paperKey = parentItem.key;
+    const settings = NS.Config.loadSettings();
     const history = await NS.MemoryManager.loadChatHistory(paperKey);
     const alignment = await NS.MemoryManager.loadAlignment(paperKey, uiState.selectedPdfKey);
     const childNotes = NS.NotesService.listChildNotes(parentItem);
@@ -983,6 +1026,47 @@
     );
     topActions.appendChild(synthBtn);
     panel.appendChild(topActions);
+
+    // Configurable continuous multi-turn memory bar (default 20 turns, disk-backed, zero RAM bloat)
+    const initialMemTurns =
+      settings.qaMemoryTurns !== undefined && Number.isFinite(Number(settings.qaMemoryTurns))
+        ? Math.max(0, Math.min(100, Math.floor(Number(settings.qaMemoryTurns))))
+        : 20;
+    const memBar = el(doc, "div", {
+      className: "ag-btn-row",
+      style: "align-items:center;gap:6px;font-size:11.5px;margin-bottom:6px;flex-wrap:wrap;",
+    });
+    memBar.appendChild(el(doc, "span", { style: "opacity:0.85;" }, "连续对话记忆："));
+    const memInput = el(doc, "input", {
+      type: "number",
+      className: "ag-input",
+      min: "0",
+      max: "100",
+      value: String(initialMemTurns),
+      title: "设置连续对话记忆轮数（默认 20；设为 0 表示每次单轮独立问答；范围 0-100）",
+      style: "width:54px;padding:2px 5px;font-size:11.5px;text-align:center;",
+    });
+    memBar.appendChild(memInput);
+    memBar.appendChild(el(doc, "span", { style: "opacity:0.85;" }, "轮"));
+    const memHint = el(
+      doc,
+      "span",
+      { style: "opacity:0.72;margin-left:auto;" },
+      initialMemTurns === 0
+        ? "单轮独立问答"
+        : `已载入 ${Math.min(history.length, initialMemTurns)}/${initialMemTurns} 轮上下文`
+    );
+    memInput.addEventListener("change", () => {
+      const clamped = Math.max(0, Math.min(100, Math.floor(Number(memInput.value || 0))));
+      memInput.value = String(clamped);
+      const s = NS.Config.loadSettings();
+      s.qaMemoryTurns = clamped;
+      NS.Config.saveSettings(s);
+      memHint.textContent =
+        clamped === 0 ? "单轮独立问答" : `已载入 ${Math.min(history.length, clamped)}/${clamped} 轮上下文`;
+    });
+    memBar.appendChild(memHint);
+    panel.appendChild(memBar);
 
     const qaStatus = el(doc, "div", { className: "ag-status", style: "display:none;" });
     panel.appendChild(qaStatus);
@@ -1211,10 +1295,49 @@
           qaStatus.textContent = "Antigravity 正在分析文献并作答...";
 
           try {
+            const latestSettings = NS.Config.loadSettings();
+            const memTurns =
+              latestSettings.qaMemoryTurns !== undefined && Number.isFinite(Number(latestSettings.qaMemoryTurns))
+                ? Math.max(0, Math.min(100, Math.floor(Number(latestSettings.qaMemoryTurns))))
+                : 20;
+            const convCtx = buildQAConversationContext(history, memTurns);
+            if (convCtx.includedTurns > 0) {
+              qaStatus.textContent = `Antigravity 正在结合最近 ${convCtx.includedTurns} 轮连续对话记忆分析文献...`;
+            }
+
             const contextSnippet = await buildPaperContextForQA(parentItem, alignment);
+            const customGlossary = String(latestSettings.customGlossary || "").trim();
+            const globalRulesText =
+              latestSettings.syncGlobalAntigravityRules !== false &&
+              NS.MemoryManager &&
+              typeof NS.MemoryManager.readGlobalAntigravityRules === "function"
+                ? await NS.MemoryManager.readGlobalAntigravityRules()
+                : "";
+            const collectionMemory =
+              latestSettings.collectionMemoryEnabled !== false &&
+              NS.MemoryManager &&
+              typeof NS.MemoryManager.loadMergedCollectionMemoryForItem === "function"
+                ? await NS.MemoryManager.loadMergedCollectionMemoryForItem(parentItem)
+                : null;
+
             const promptParts = [
               `当前论文标题：${(parentItem.getField && parentItem.getField("title")) || "Untitled"}`,
             ];
+            if (customGlossary) {
+              promptParts.push(`【用户自定义术语与偏好表（最高优先级）】\n${customGlossary}`);
+            }
+            if (collectionMemory && (collectionMemory.glossaryText || collectionMemory.recentPapersText)) {
+              const colInfo = [];
+              if (collectionMemory.glossaryText) colInfo.push(`同文件夹术语表：${collectionMemory.glossaryText}`);
+              if (collectionMemory.recentPapersText) colInfo.push(`同文件夹近期文献背景：\n${collectionMemory.recentPapersText}`);
+              promptParts.push(
+                `【Zotero 同文件夹跨文献记忆${
+                  collectionMemory.collectionNames && collectionMemory.collectionNames.length > 0
+                    ? `（${collectionMemory.collectionNames.join(" / ")}）`
+                    : ""
+                }】\n${colInfo.join("\n")}`
+              );
+            }
             if (uiState.pendingQuote) {
               promptParts.push(
                 `用户选中的论文原文${uiState.pendingPage ? `（第 ${uiState.pendingPage} 页）` : ""}：\n"""\n${
@@ -1228,12 +1351,23 @@
             if (contextSnippet) {
               promptParts.push(`【论文全文参考上下文】\n${contextSnippet}`);
             }
-            promptParts.push(`【用户问题】\n${q}`);
+            if (convCtx.text) {
+              promptParts.push(
+                `【本篇文献最近 ${convCtx.includedTurns} 轮连续对话记忆（请衔接前文讨论继续作答，勿重复已讲过的背景）】\n${convCtx.text}`
+              );
+            }
+            promptParts.push(`【用户当前问题】\n${q}`);
+
+            const qaSystemParts = [
+              "你是博士生学术科研助手。请基于所提供的论文上下文、同文件夹领域背景、连续对话记忆、用户选中文本与附带图片，用清晰、严谨、客观的中文回答问题。引用具体结论时标明对应的 Figure 编号或页码。",
+            ];
+            if (globalRulesText) {
+              qaSystemParts.push("", "【已自动同步的本机 Antigravity 全局学术规范（AGENTS.md）】", globalRulesText);
+            }
 
             const res = await NS.AIClient.generate({
               task: "chat",
-              systemPrompt:
-                "你是博士生学术科研助手。请基于所提供的论文上下文、用户选中文本与附带图片，用清晰、严谨、客观的中文回答问题。引用具体结论时标明对应的 Figure 编号或页码。",
+              systemPrompt: qaSystemParts.join("\n"),
               prompt: promptParts.join("\n\n"),
               imagePaths: uiState.pendingImages.slice(),
             });
@@ -1741,5 +1875,6 @@
     openAndFocusSidebar,
     tokenizeSidebarProse,
     isReferenceParagraph,
+    buildQAConversationContext,
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

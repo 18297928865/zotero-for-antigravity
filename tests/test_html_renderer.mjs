@@ -254,3 +254,94 @@ test("Mirrors 3-column Science magazine layout with col-1-2 spanning title/figur
   assert.ok(html.includes('<div class="ag-col ag-col-3">'));
   assert.ok(html.includes('id="fig-fig_03"'));
 });
+
+test("buildBatchPrompt enforces syntactic rigor, syncs global rules/glossary/collection memory, and supports tagless free-flow mode", () => {
+  const batch = [
+    { id: "P0001", page: 1, column: "left", isHeading: false, isCaption: false, text: "Rather than import into mitochondria in stressed worms, ATFS-1 accumulated in the nucleus." },
+    { id: "P0002", page: 1, column: "full", isHeading: false, isCaption: true, figureLabel: "Fig. 1", text: "Fig. 1. Nuclear localization of ATFS-1." },
+  ];
+
+  const tagged = AG.Translator.buildBatchPrompt({
+    batch,
+    batchIndex: 0,
+    totalBatches: 1,
+    title: "ATFS-1 Paper",
+    outline: "Results",
+    layoutLabel: "三栏排版",
+    presetPrompt: "逐字翻译",
+    globalRulesText: "Rule X: Always verify nested comparisons.",
+    customGlossary: "import efficiency => 导入效率",
+    collectionMemory: {
+      collectionNames: ["线粒体应激"],
+      glossaryText: "线粒体未折叠蛋白反应 (UPRmt)",
+      recentPapersText: "- 《Paper 1》：核心结论",
+    },
+    freeFlowMode: false,
+  });
+
+  assert.ok(tagged.systemPrompt.includes("嵌套比较结构"));
+  assert.ok(tagged.systemPrompt.includes("rather than A in X, we observed B"));
+  assert.ok(tagged.systemPrompt.includes("Rule X: Always verify nested comparisons."));
+  assert.ok(tagged.prompt.includes("import efficiency => 导入效率"));
+  assert.ok(tagged.prompt.includes("线粒体未折叠蛋白反应 (UPRmt)"));
+  assert.ok(tagged.prompt.includes("[P0001"));
+
+  const freeFlow = AG.Translator.buildBatchPrompt({
+    batch,
+    batchIndex: 0,
+    totalBatches: 1,
+    title: "ATFS-1 Paper",
+    outline: "Results",
+    presetPrompt: "逐字翻译",
+    freeFlowMode: true,
+  });
+  assert.ok(freeFlow.systemPrompt.includes("自由长文直译"));
+  assert.ok(!freeFlow.prompt.includes("[P0001"));
+  assert.ok(!freeFlow.prompt.includes("[P0002"));
+});
+
+test("alignFreeFlowTranslation aligns tagless Word-like output via Figure-caption anchors without dropping text", () => {
+  const expected = [
+    { id: "P0001", isCaption: false, text: "Short intro paragraph one." },
+    { id: "P0002", isCaption: false, text: "Longer results paragraph two explaining mitochondrial import efficiency and nuclear translocation in detail." },
+    { id: "P0003", isCaption: true, figureLabel: "Fig. 1", text: "Fig. 1. Mitochondrial import assay." },
+    { id: "P0004", isCaption: false, text: "Discussion paragraph after Figure 1." },
+  ];
+
+  // Case 1: exact 1:1 natural paragraph match
+  const exactRaw = [
+    "简短引言第一段。",
+    "更长的结果第二段，详细阐述线粒体导入效率与入核机制。",
+    "Fig. 1. 线粒体导入实验。",
+    "图1之后的讨论段落。",
+  ].join("\n\n");
+  const exactMap = AG.Translator.alignFreeFlowTranslation(exactRaw, expected);
+  assert.equal(exactMap.size, 4);
+  assert.equal(exactMap.get("P0003"), "Fig. 1. 线粒体导入实验。");
+
+  // Case 2: model split P0002 into 2 paragraphs -> Fig. 1 anchor locks P0003 and preserves all translated text
+  const splitRaw = [
+    "简短引言第一段。",
+    "结果第二段前半部分。",
+    "结果第二段后半部分（紧跟阐述入核机制）。",
+    "Fig. 1. 线粒体导入实验。",
+    "图1之后的讨论段落。",
+  ].join("\n\n");
+  const splitMap = AG.Translator.alignFreeFlowTranslation(splitRaw, expected);
+  assert.equal(splitMap.size, 4);
+  assert.equal(splitMap.get("P0001"), "简短引言第一段。");
+  assert.ok(splitMap.get("P0002").includes("结果第二段前半部分") && splitMap.get("P0002").includes("结果第二段后半部分"));
+  assert.equal(splitMap.get("P0003"), "Fig. 1. 线粒体导入实验。");
+  assert.equal(splitMap.get("P0004"), "图1之后的讨论段落。");
+});
+
+test("extractStructuredTerms extracts bilingual glossary terms while ignoring Figure/Table citations", () => {
+  const terms = AG.Translator.extractStructuredTerms([
+    {
+      zh: "线粒体未折叠蛋白反应（UPRmt）受导入效率（import efficiency）调控，见图示（Fig. 1）与补充表（Table 1）。",
+    },
+  ]);
+  assert.ok(terms.some((t) => t.zh === "线粒体未折叠蛋白反应" && t.en === "UPRmt"));
+  assert.ok(terms.some((t) => t.zh === "导入效率" && t.en === "import efficiency"));
+  assert.ok(!terms.some((t) => /^fig|table/i.test(t.en)));
+});

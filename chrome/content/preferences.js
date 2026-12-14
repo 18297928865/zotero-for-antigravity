@@ -108,7 +108,28 @@ var ZoteroAntigravityPrefs = (function () {
     }
     loadPresetEditor(s, presetSel.value);
 
-    // 4. Performance & memory
+    // 4. Academic rules sync, cross-paper memory & multi-turn Q&A
+    if ($("ag-sync-global-rules")) {
+      $("ag-sync-global-rules").checked = s.syncGlobalAntigravityRules !== false;
+    }
+    if ($("ag-free-flow-mode")) {
+      $("ag-free-flow-mode").checked = Boolean(s.freeFlowTranslationMode);
+    }
+    if ($("ag-collection-memory")) {
+      $("ag-collection-memory").checked = s.collectionMemoryEnabled !== false;
+    }
+    if ($("ag-qa-memory-turns")) {
+      const turns =
+        s.qaMemoryTurns !== undefined && Number.isFinite(Number(s.qaMemoryTurns))
+          ? Math.max(0, Math.min(100, Math.floor(Number(s.qaMemoryTurns))))
+          : 20;
+      $("ag-qa-memory-turns").value = String(turns);
+    }
+    if ($("ag-custom-glossary")) {
+      $("ag-custom-glossary").value = s.customGlossary || "";
+    }
+
+    // 5. Performance & memory
     $("ag-max-ram-papers").value = String(s.maxCachedPapersInRam || 2);
     $("ag-figure-dpi").value = String(s.figureDpi || 150);
     $("ag-max-chunk-chars").value = String(s.maxChunkChars || 95000);
@@ -357,9 +378,39 @@ var ZoteroAntigravityPrefs = (function () {
       }
     });
 
+    function applyMemoryAndRulesToSettings(s) {
+      if ($("ag-sync-global-rules")) {
+        s.syncGlobalAntigravityRules = $("ag-sync-global-rules").checked;
+      }
+      if ($("ag-free-flow-mode")) {
+        s.freeFlowTranslationMode = $("ag-free-flow-mode").checked;
+      }
+      if ($("ag-collection-memory")) {
+        s.collectionMemoryEnabled = $("ag-collection-memory").checked;
+      }
+      if ($("ag-qa-memory-turns")) {
+        const parsed = Number($("ag-qa-memory-turns").value);
+        s.qaMemoryTurns = Number.isFinite(parsed) ? Math.max(0, Math.min(100, Math.floor(parsed))) : 20;
+      }
+      if ($("ag-custom-glossary")) {
+        s.customGlossary = $("ag-custom-glossary").value.trim();
+      }
+    }
+
+    if ($("ag-btn-save-memory")) {
+      $("ag-btn-save-memory").addEventListener("click", () => {
+        const s = AG.Config.loadSettings();
+        applyMemoryAndRulesToSettings(s);
+        AG.Config.saveSettings(s);
+        renderAll();
+        $("ag-model-check-status").textContent = `已保存全局规则同步、跨文献记忆、自定义术语与多轮对话记忆长度（${s.qaMemoryTurns} 轮）。`;
+      });
+    }
+
     // Performance & Memory
     $("ag-btn-save-perf").addEventListener("click", () => {
       const s = AG.Config.loadSettings();
+      applyMemoryAndRulesToSettings(s);
       s.maxCachedPapersInRam = Math.max(1, Math.min(8, Number($("ag-max-ram-papers").value || 2)));
       s.figureDpi = Math.max(96, Math.min(300, Number($("ag-figure-dpi").value || 150)));
       s.maxChunkChars = Math.max(10000, Math.min(200000, Number($("ag-max-chunk-chars").value || 95000)));

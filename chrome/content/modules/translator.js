@@ -186,36 +186,71 @@
     return headings.length > 0 ? headings.join("\n") : "(Single continuous document)";
   }
 
-  function buildBatchPrompt({ batch, batchIndex, totalBatches, title, outline, layoutLabel, hasPageImages, rawPageContext, presetPrompt, glossaryHint, prevContextPairs }) {
-    const formattedParas = batch
-      .map((p) => {
-        const tag = p.isHeading ? "HEADING" : p.isCaption ? "CAPTION" : "PARA";
-        const colTag = p.column && p.column !== "full" ? `|${p.column}` : "";
-        return `[${p.id}|${tag}|p.${p.page}${colTag}]\n${p.text}`;
-      })
-      .join("\n\n");
+  function buildBatchPrompt({
+    batch,
+    batchIndex,
+    totalBatches,
+    title,
+    outline,
+    layoutLabel,
+    hasPageImages,
+    rawPageContext,
+    globalRulesText,
+    customGlossary,
+    collectionMemory,
+    freeFlowMode,
+    presetPrompt,
+    glossaryHint,
+    prevContextPairs,
+  }) {
+    const formattedParas = freeFlowMode
+      ? batch.map((p) => p.text).join("\n\n")
+      : batch
+          .map((p) => {
+            const tag = p.isHeading ? "HEADING" : p.isCaption ? "CAPTION" : "PARA";
+            const colTag = p.column && p.column !== "full" ? `|${p.column}` : "";
+            return `[${p.id}|${tag}|p.${p.page}${colTag}]\n${p.text}`;
+          })
+          .join("\n\n");
 
     const systemParts = [
-      "你是一位严谨的学术文献逐字翻译专家，服务于博士生组会文献精读与汇报。",
+      "你是一位顶尖生命科学/学术文献精译专家，服务于博士生组会文献精读与汇报。",
       "【用户自定义翻译要求】",
       presetPrompt,
       "",
-      "【硬性输出格式与质量规范】",
-      "1. 必须忠于原文逐字翻译每一个编号段落，严禁合并、省略、改写或总结正文内容，严禁在正文段落之间穿插总结、评论或批判审计。",
-      "2. 严格保留每个段落的原始编号标签 `[Pxxxx]` 独占一行或位于段首，紧跟对应中文译文，便于系统做 1:1 精确原文对齐。",
-      "3. 保留所有 Figure / Fig. / Extended Data Fig. / Supplementary Fig. / Table 引用编号（如 Fig. 1a、Extended Data Fig. 2）。",
-      "4. 专业符号、受体亚型、统计量与基因名请使用纯净 Unicode 或 HTML <sup>/<sub>/<i>（如 5-HT<sub>2A</sub>、UPR<sup>mt</sup>、<i>hsp-16</i>、±、μM、Å、K<sub>i</sub>、EC<sub>50</sub>），严禁输出原始 LaTeX `$...$` 代码、裸露 Markdown 星号（如 *hsp-16*、**加粗**）或反引号。",
-      "5. 仔细推敲英文嵌套比较结构、否定对照结构（rather than A in X, we observed B）与指代关系，确保中文句法清晰无歧义。",
-      "6. 如果个别段落中残存了无意义的页眉、页脚、作者单位脚注、相邻杂志文章片段或孤立图内文字，请仅输出 `[Pxxxx] [SKIP]`，系统会自动剔除，绝对不要翻译也不要输出“（页眉）”之类标注。",
+      "【译文句法与学术表达铁律（与 Antigravity 旗舰精译对齐）】",
+      "1. **段内自然中文学术行文**：严禁机械翻译腔！在 100% 忠实于原文全部信息、绝不删减或改写事实的前提下，允许并鼓励在每个自然段内部按中文学术论文习惯自然调整语序、将超长英文复合句拆分为流畅清晰的中文句子，达到可直接放入 Word 精读稿的出版级可读性。",
+      "2. **嵌套比较结构**：遇到嵌套比较（如 `the relative movement over 2 weeks compared to remounts was greater than in B`），务必将基准修饰语紧贴主语名词短语（如“（该组中）2 周内相对于重固定基线而言的相对移动幅度，大于 B 中的相应幅度”），严禁把“与……相比”随意抽到句首造成比较对象错乱。",
+      "3. **否定对照结构**：遇到 `rather than A in X, we observed B`，必须准确译为“在 X 中，我们观察到的并非 A，而是 B”，绝不译成“与 X 中的 A 不同，我们观察到了 B”（避免错误暗示 X 中实际发生了 A）。",
+      "4. **从句与指代消歧**：结合上下文明确所有定语从句、分词修饰语及代词指代对象，确保中文逻辑清晰无歧义；严禁在正文段落之间穿插总结、评论或批判审计。",
+      "5. **纯净专业格式**：保留所有 Figure / Fig. / Extended Data Fig. / Supplementary Fig. / Table 编号（如 Fig. 1a、Extended Data Fig. 2）；受体亚型、上下标、统计量与基因名使用纯净 Unicode 或 HTML <sup>/<sub>/<i>（如 5-HT<sub>2A</sub>、UPR<sup>mt</sup>、<i>hsp-16</i>、±、μM、Å、K<sub>i</sub>、EC<sub>50</sub>），严禁输出原始 LaTeX `$...$`、裸露 Markdown 星号（`*hsp-16*`、`**加粗**`）或反引号。",
     ];
+
+    if (freeFlowMode) {
+      systemParts.push(
+        "6. **自由长文直译格式（类 Word 无标签输出）**：本次采用无 `[Pxxxx]` 标签的自由长文直译模式。请一气呵成自然流畅地逐段翻译全文，**严格保持与原文一一对应的自然段落数量并用空行分隔**（每段对应原文一个自然段或图注），保留每条图注开头的原始图号（如 `Fig. 1.`、`Extended Data Fig. 2 |`），不要输出任何 `[Pxxxx]` 编号或额外开场白/结语。"
+      );
+    } else {
+      systemParts.push(
+        "6. **段落对齐锚点**：严格保留每个自然段首的 `[Pxxxx]` 编号标签独占一行或位于段首，紧跟该段自然流畅的中文译文（段内可自由断句润色，但不得合并或遗漏任何 `[Pxxxx]` 编号）。若个别段落纯属残存页眉、页脚、作者单位脚注、相邻杂志文章或孤立图内文字，仅输出 `[Pxxxx] [SKIP]`，系统会自动剔除，绝对不要翻译也不要输出“（页眉）”字样。"
+      );
+    }
 
     if (hasPageImages) {
       systemParts.push(
         "",
         "【AI 原生原页视觉对照纠错指令（最高优先级）】",
-        "7. 本次请求同时附带了原论文每一页的高清原页渲染图。翻译每个 `[Pxxxx]` 时，请直接对照原页图像核验真实排版与完整英文原文：",
+        "7. 本次请求同时附带了原论文每一页的高清原页渲染图。请直接对照原页图像核验真实排版与完整英文原文：",
         "   - 若 PDF 文本层存在漏行、跨栏断词粘连（如 `canTo`）、连字符残缺、或字体编码失真（如把原图中的 `μg/ml` 误提成 `mg/ml`、丢失上下标），请直接依据原页图像上的完整原文补全纠正后再逐字翻译，严禁输出省略号 `……` 跳过残缺句子！",
         "   - 若某段中间混入了作者单位脚注或页眉，请自动剥离杂项，仅保留并流畅翻译完整正文。"
+      );
+    }
+
+    if (globalRulesText) {
+      systemParts.push(
+        "",
+        "【已自动同步的本机 Antigravity 全局翻译规范（AGENTS.md）】",
+        globalRulesText
       );
     }
 
@@ -223,17 +258,36 @@
 
     const userParts = [
       `论文标题：${title}`,
-      layoutLabel ? `已自动识别的原文排版方式：${layoutLabel}（系统将在译文 HTML 中保持原文分栏与图表原位，请严格按 [Pxxxx] 逐段忠实翻译，不要打乱、合并或重排段落顺序）。` : "",
+      layoutLabel ? `已自动识别的原文排版方式：${layoutLabel}（系统将在译文 HTML 中保持原文分栏与图表原位，请严格保持自然段顺序，不要打乱、合并或重排段落顺序）。` : "",
       hasPageImages
         ? "已附带本批次对应页面的原版 PDF 渲染图，请像直接阅读原 PDF 一样对照原页图像核验每一段文字后再逐字翻译。"
         : "",
       totalBatches > 1
         ? `当前为超长论文的宏观连贯译段第 ${batchIndex + 1}/${totalBatches} 部分（请严格结合全文大纲、前文衔接语境与已确立术语表保持全文风格与译名 100% 统一）。`
-        : "以下为整篇论文清洗核验后的完整正文，请通读全文后一次性从头到尾逐段精确翻译，保持全文术语与语境完全连贯。",
+        : "以下为整篇论文清洗核验后的完整正文，请通读全文后一次性从头到尾精确流畅翻译，保持全文术语与语境完全连贯。",
       "",
       "【全文章节大纲】",
       outline,
     ].filter((x, idx) => idx === 0 || x !== "" || idx === 4);
+
+    if (customGlossary && String(customGlossary).trim()) {
+      userParts.push("", "【用户自定义强制术语与偏好表（最高优先级，必须严格遵守）】", String(customGlossary).trim());
+    }
+
+    if (collectionMemory && (collectionMemory.glossaryText || collectionMemory.recentPapersText)) {
+      const colLabel =
+        collectionMemory.collectionNames && collectionMemory.collectionNames.length > 0
+          ? `（所属文件夹：${collectionMemory.collectionNames.join(" / ")}）`
+          : "";
+      const memLines = [];
+      if (collectionMemory.glossaryText) {
+        memLines.push(`同领域已沉淀术语（保持全文件夹译名统一）：${collectionMemory.glossaryText}`);
+      }
+      if (collectionMemory.recentPapersText) {
+        memLines.push(`同文件夹近期已读文献背景：\n${collectionMemory.recentPapersText}`);
+      }
+      userParts.push("", `【Zotero 同文件夹跨文献记忆与术语库${colLabel}】`, memLines.join("\n"));
+    }
 
     if (rawPageContext) {
       userParts.push("", "【未删减原页完整文本参考（仅用于在某段疑似漏行时补全原句，请勿重复输出）】", rawPageContext);
@@ -252,11 +306,117 @@
 
     userParts.push(
       "",
-      "【待翻译正文（请严格按 [Pxxxx] 编号逐段输出纯译文，不要遗漏任何编号）】",
+      freeFlowMode
+        ? `【待翻译正文（共 ${batch.length} 个自然段，请无标签自然流畅逐段输出中文译文，段间空一行）】`
+        : "【待翻译正文（请严格按 [Pxxxx] 编号逐段输出纯译文，不要遗漏任何编号）】",
       formattedParas
     );
 
     return { systemPrompt, prompt: userParts.join("\n") };
+  }
+
+  /**
+   * Deterministic local post-aligner for tagless Free-Flow Word-like translation mode.
+   * Uses Figure-caption anchor matching + proportional piecewise alignment so offline bidirectional
+   * lookup and original-layout HTML mirroring remain fully intact even without [Pxxxx] tags!
+   */
+  function alignFreeFlowTranslation(rawOutput, expectedParagraphs) {
+    const resultMap = new Map();
+    const expected = expectedParagraphs || [];
+    if (expected.length === 0) return resultMap;
+
+    // If model emitted [Pxxxx] tags anyway, prefer exact tagged parser
+    if (/\[P\d{3,5}(?:\|[^\]]*)?\]/.test(String(rawOutput || ""))) {
+      return parseTaggedTranslation(rawOutput, expected);
+    }
+
+    const rawParas = String(rawOutput || "")
+      .replace(/\r\n/g, "\n")
+      .replace(/^```[^\n]*\n?|\n?```$/g, "")
+      .split(/\n{2,}/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (rawParas.length === 0) return resultMap;
+
+    // Fast path: exact 1:1 natural paragraph count match
+    if (rawParas.length === expected.length) {
+      for (let i = 0; i < expected.length; i++) {
+        resultMap.set(expected[i].id, rawParas[i]);
+      }
+      return resultMap;
+    }
+
+    // Build deterministic anchors on Figure captions (e.g. "Fig. 1", "Extended Data Fig. 2")
+    const normFig = (s) =>
+      String(s || "")
+        .toLowerCase()
+        .replace(/\bfigs?\.?\s*/g, "figure ")
+        .replace(/\s+/g, " ")
+        .trim();
+    const anchors = [{ expIdx: -1, rawIdx: -1 }];
+    let lastRawAnchor = -1;
+    for (let ei = 0; ei < expected.length; ei++) {
+      const ep = expected[ei];
+      if (!ep.isCaption || !ep.figureLabel) continue;
+      const targetKey = normFig(ep.figureLabel);
+      for (let ri = lastRawAnchor + 1; ri < rawParas.length; ri++) {
+        const head = normFig(rawParas[ri].slice(0, 60));
+        if (head.startsWith(targetKey)) {
+          anchors.push({ expIdx: ei, rawIdx: ri });
+          resultMap.set(ep.id, rawParas[ri]);
+          lastRawAnchor = ri;
+          break;
+        }
+      }
+    }
+    anchors.push({ expIdx: expected.length, rawIdx: rawParas.length });
+
+    // Piecewise proportional alignment inside each interval between anchors
+    for (let a = 0; a < anchors.length - 1; a++) {
+      const expStart = anchors[a].expIdx + 1;
+      const expEnd = anchors[a + 1].expIdx;
+      const rawStart = anchors[a].rawIdx + 1;
+      const rawEnd = anchors[a + 1].rawIdx;
+      const expCount = expEnd - expStart;
+      const rawCount = rawEnd - rawStart;
+      if (expCount <= 0 || rawCount <= 0) continue;
+
+      if (expCount === rawCount) {
+        for (let k = 0; k < expCount; k++) {
+          resultMap.set(expected[expStart + k].id, rawParas[rawStart + k]);
+        }
+      } else if (rawCount > expCount) {
+        // Group extra raw paragraphs proportionally by expected English character length
+        const weights = [];
+        let totalW = 0;
+        for (let k = 0; k < expCount; k++) {
+          const w = Math.max(20, (expected[expStart + k].text || expected[expStart + k].en || "").length);
+          weights.push(w);
+          totalW += w;
+        }
+        let cursor = rawStart;
+        let cumW = 0;
+        for (let k = 0; k < expCount; k++) {
+          cumW += weights[k];
+          const remainingExp = expCount - 1 - k;
+          const targetEnd =
+            k === expCount - 1
+              ? rawEnd
+              : Math.min(rawEnd - remainingExp, Math.max(cursor + 1, rawStart + Math.round((cumW / totalW) * rawCount)));
+          const slice = rawParas.slice(cursor, targetEnd);
+          resultMap.set(expected[expStart + k].id, slice.join("\n"));
+          cursor = targetEnd;
+        }
+      } else {
+        // Fewer raw paragraphs than expected: assign in order, never dropping translated text
+        for (let k = 0; k < rawCount; k++) {
+          resultMap.set(expected[expStart + k].id, rawParas[rawStart + k]);
+        }
+      }
+    }
+
+    return resultMap;
   }
 
   /**
@@ -281,36 +441,39 @@
       }
     }
 
-    // Fallback if model omitted [Pxxxx] tags: align non-empty paragraphs in order
+    // Fallback if model omitted [Pxxxx] tags: use anchor-aware free-flow aligner
     if (resultMap.size === 0 && expectedParagraphs.length > 0) {
-      const rawParas = text
-        .split(/\n{2,}/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      for (let i = 0; i < expectedParagraphs.length && i < rawParas.length; i++) {
-        resultMap.set(expectedParagraphs[i].id, rawParas[i]);
-      }
+      return alignFreeFlowTranslation(rawOutput, expectedParagraphs);
     }
 
     return resultMap;
   }
 
-  function extractGlossarySnippet(translatedPairs) {
+  function extractStructuredTerms(translatedPairs, maxTerms = 45) {
     const terms = [];
-    const termRe = /([\u4e00-\u9fff]{2,12})\s*[（(]([A-Za-z][A-Za-z0-9\-\s]{2,36})[）)]/g;
+    const termRe = /([\u4e00-\u9fff]{2,14})\s*[（(]([A-Za-z][A-Za-z0-9\-\s/,]{1,42})[）)]/g;
+    const leadNoiseRe = /^(?:以及|通过|导致|引起|称为|作为|用于|具有|包括|属于|关于|基于|针对|受|被|由|将|把|对|在|与|和|及|的|其|该|此|为|即|是|称)+/;
     const seen = new Set();
-    for (const pair of translatedPairs) {
+    for (const pair of translatedPairs || []) {
       let m;
       while ((m = termRe.exec(pair.zh || "")) !== null) {
-        const key = m[2].toLowerCase().trim();
-        if (!seen.has(key)) {
+        const zh = m[1].trim().replace(leadNoiseRe, "").trim();
+        const en = m[2].trim();
+        const key = en.toLowerCase();
+        if (zh.length >= 2 && !seen.has(key) && en.length >= 2 && !/^(?:fig|figure|table|extended\s+data|supplementary)/i.test(en)) {
           seen.add(key);
-          terms.push(`${m[1]} (${m[2].trim()})`);
-          if (terms.length >= 35) return terms.join("；");
+          terms.push({ zh, en });
+          if (terms.length >= maxTerms) return terms;
         }
       }
     }
-    return terms.join("；");
+    return terms;
+  }
+
+  function extractGlossarySnippet(translatedPairs) {
+    return extractStructuredTerms(translatedPairs, 35)
+      .map((t) => `${t.zh} (${t.en})`)
+      .join("；");
   }
 
   async function buildPostSummary({ title, alignedParagraphs, preset, providerId, model }) {
@@ -514,6 +677,22 @@
         if (pi && pi.page && pi.path) pageImageByNum.set(Number(pi.page), pi.path);
       }
       const visionActive = isVisionModelEnabled(settings, options) && pageImageByNum.size > 0;
+      const freeFlowMode =
+        options.freeFlowMode !== undefined ? Boolean(options.freeFlowMode) : Boolean(settings.freeFlowTranslationMode);
+      const customGlossary = String(settings.customGlossary || "").trim();
+      const globalRulesText =
+        settings.syncGlobalAntigravityRules !== false &&
+        NS.MemoryManager &&
+        typeof NS.MemoryManager.readGlobalAntigravityRules === "function"
+          ? await NS.MemoryManager.readGlobalAntigravityRules()
+          : "";
+      const collectionMemory =
+        settings.collectionMemoryEnabled !== false &&
+        NS.MemoryManager &&
+        typeof NS.MemoryManager.loadMergedCollectionMemoryForItem === "function"
+          ? await NS.MemoryManager.loadMergedCollectionMemoryForItem(parentItem)
+          : null;
+
       const batches = buildHolisticBatches(
         parsed.paragraphs,
         Number(settings.maxChunkChars || 95000),
@@ -521,8 +700,16 @@
       );
       const outline = buildPaperOutline(parsed.paragraphs);
 
+      const featureBadges = [];
+      if (visionActive) featureBadges.push(`AI 原页视觉对照（${pageImageByNum.size} 页）`);
+      if (freeFlowMode) featureBadges.push("自由长文直译");
+      if (globalRulesText) featureBadges.push("同步本机全局规则");
+      if (collectionMemory && collectionMemory.collectionNames && collectionMemory.collectionNames.length > 0) {
+        featureBadges.push(`同文件夹记忆（${collectionMemory.collectionNames[0]}）`);
+      }
+
       updateProgress(
-        `2/5 已识别原文排版：${layoutLabel}${visionActive ? ` · AI 原生视觉对照（${pageImageByNum.size} 页原图）` : ""}；共 ${parsed.paragraphs.length} 段正文与 ${parsed.figures.length} 张插图${cleanedNotice}，开始${
+        `2/5 已识别原文排版：${layoutLabel}${featureBadges.length > 0 ? " · " + featureBadges.join(" · ") : ""}；共 ${parsed.paragraphs.length} 段正文与 ${parsed.figures.length} 张插图${cleanedNotice}，开始${
           batches.length === 1 ? "整篇一次性" : ` ${batches.length} 段宏观连贯`
         }翻译...`
       );
@@ -569,6 +756,10 @@
           presetPrompt: preset.prompt,
           glossaryHint,
           prevContextPairs,
+          globalRulesText,
+          customGlossary,
+          collectionMemory,
+          freeFlowMode,
         });
 
         const res = await NS.AIClient.generate({
@@ -583,7 +774,9 @@
         usedModel = res.model || usedModel;
         usedProvider = res.providerId || usedProvider;
 
-        const batchMap = parseTaggedTranslation(res.text, batch);
+        const batchMap = freeFlowMode
+          ? alignFreeFlowTranslation(res.text, batch)
+          : parseTaggedTranslation(res.text, batch);
         for (const [k, v] of batchMap.entries()) {
           translatedMap.set(k, v);
         }
@@ -608,6 +801,10 @@
             presetPrompt: preset.prompt,
             glossaryHint: glossaryHint || extractGlossarySnippet(doneTail),
             prevContextPairs: doneTail,
+            globalRulesText,
+            customGlossary,
+            collectionMemory,
+            freeFlowMode: false,
           });
           const contRes = await NS.AIClient.generate({
             task: "translate",
@@ -731,6 +928,10 @@
                   "\n\n【强制原页自愈修复指令】以下段落检测到段首/段尾残缺、段中省略号（……）或断词粘连。请务必直接对照附带的原页图像与未删减原页文本，补全缺失的英文原句后再完整逐字翻译，严禁使用省略号跳过任何内容！",
                 glossaryHint,
                 prevContextPairs: [],
+                globalRulesText,
+                customGlossary,
+                collectionMemory,
+                freeFlowMode: false,
               });
               const repairRes = await NS.AIClient.generate({
                 task: "translate",
@@ -804,6 +1005,8 @@
       }
 
       const translatedAt = new Date().toISOString();
+      const collectionMemoryNames =
+        (collectionMemory && Array.isArray(collectionMemory.collectionNames) && collectionMemory.collectionNames) || [];
       const alignmentRecord = {
         version: 1,
         parentItemKey: paperKey,
@@ -819,6 +1022,9 @@
         layoutProfile,
         articleBoundary: parsed.articleBoundary || null,
         aiNativeVisionUsed: visionActive,
+        freeFlowMode,
+        syncedGlobalRules: Boolean(globalRulesText),
+        collectionMemoryNames,
         preserveOriginalLayout: settings.preserveOriginalLayout !== false,
         skippedSections: parsed.skippedSections || [],
         paragraphs: alignedParagraphs,
@@ -828,6 +1034,43 @@
       };
 
       await NS.MemoryManager.saveAlignment(paperKey, alignmentRecord, pdfKey || pdfAttachment.key);
+
+      // Persist extracted domain terminology & concise paper summary to Zotero Collection disk memory (zero RAM overhead)
+      if (
+        settings.collectionMemoryEnabled !== false &&
+        NS.MemoryManager &&
+        typeof NS.MemoryManager.resolveItemCollections === "function" &&
+        typeof NS.MemoryManager.updateCollectionMemory === "function"
+      ) {
+        try {
+          const itemCols = NS.MemoryManager.resolveItemCollections(parentItem);
+          if (itemCols.length > 0) {
+            const learnedTerms = extractStructuredTerms(alignedParagraphs, 45);
+            let miniSummary = "";
+            if (postSummary) {
+              miniSummary = String(postSummary)
+                .replace(/^#+\s.*$/gm, "")
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 200);
+            } else {
+              const firstBody = alignedParagraphs.find((p) => !p.isHeading && !p.isCaption && (p.zh || "").length >= 30);
+              miniSummary = firstBody ? String(firstBody.zh || "").replace(/\s+/g, " ").trim().slice(0, 200) : "";
+            }
+            for (const col of itemCols) {
+              await NS.MemoryManager.updateCollectionMemory(col.key, {
+                collectionName: col.name,
+                paperKey,
+                paperTitle,
+                shortSummary: miniSummary,
+                terms: learnedTerms,
+              });
+            }
+          }
+        } catch (_colErr) {
+          // Non-fatal: disk collection memory update failure should never abort translation
+        }
+      }
 
       const htmlContent = NS.HtmlRenderer.renderTranslatedHtml({
         title: paperTitle,
@@ -947,7 +1190,10 @@
     resolveParentAndPdf,
     findExistingTranslationAttachment,
     buildHolisticBatches,
+    buildBatchPrompt,
+    alignFreeFlowTranslation,
     parseTaggedTranslation,
+    extractStructuredTerms,
     extractPaperForReview,
     translatePaperItem,
     rerenderTranslationAttachment,
