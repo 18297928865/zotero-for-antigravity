@@ -65,11 +65,16 @@
       s = s.replace(re, rep);
     }
 
-    // Preserve safe inline <sup>/<sub> tags if model already emitted them
+    // Preserve safe inline <sup>/<sub>/<i>/<em>/<b>/<strong>/<code> tags & Markdown bold/italic/code
     s = s
       .replace(/<sup>(.*?)<\/sup>/gi, "§§SUP_OPEN§§$1§§SUP_CLOSE§§")
       .replace(/<sub>(.*?)<\/sub>/gi, "§§SUB_OPEN§§$1§§SUB_CLOSE§§")
-      .replace(/\*\*(.+?)\*\*/g, "§§B_OPEN§§$1§§B_CLOSE§§");
+      .replace(/<(?:i|em)>(.*?)<\/(?:i|em)>/gi, "§§EM_OPEN§§$1§§EM_CLOSE§§")
+      .replace(/<(?:b|strong)>(.*?)<\/(?:b|strong)>/gi, "§§B_OPEN§§$1§§B_CLOSE§§")
+      .replace(/<code>(.*?)<\/code>/gi, "§§CODE_OPEN§§$1§§CODE_CLOSE§§")
+      .replace(/\*\*((?:(?!\*\*)[^\n])+?)\*\*/g, "§§B_OPEN§§$1§§B_CLOSE§§")
+      .replace(/`([^`\n]+?)`/g, "§§CODE_OPEN§§$1§§CODE_CLOSE§§")
+      .replace(/(?<![A-Za-z0-9*])\*([^*\s\n](?:[^*\n]*?[^*\s\n])?)\*(?![A-Za-z0-9*])/g, "§§EM_OPEN§§$1§§EM_CLOSE§§");
 
     s = escapeHtml(s);
 
@@ -78,8 +83,12 @@
       .replace(/§§SUP_CLOSE§§/g, "</sup>")
       .replace(/§§SUB_OPEN§§/g, "<sub>")
       .replace(/§§SUB_CLOSE§§/g, "</sub>")
+      .replace(/§§EM_OPEN§§/g, "<em>")
+      .replace(/§§EM_CLOSE§§/g, "</em>")
       .replace(/§§B_OPEN§§/g, "<strong>")
-      .replace(/§§B_CLOSE§§/g, "</strong>");
+      .replace(/§§B_CLOSE§§/g, "</strong>")
+      .replace(/§§CODE_OPEN§§/g, "<code>")
+      .replace(/§§CODE_CLOSE§§/g, "</code>");
 
     return s;
   }

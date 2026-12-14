@@ -45,19 +45,57 @@
   };
 
   /**
-   * Tokenize translated paragraph text into structured spans so Figure references,
-   * Literature citations, and <sup>/<sub> render with distinct visual colors & formatting (XSS-safe).
+   * Normalize accidental raw LaTeX inline symbols into crisp Unicode / <sup> / <sub> before DOM tokenization.
+   */
+  function normalizeInlineSymbols(rawText) {
+    let s = String(rawText || "").replace(/[\ue000-\uf8ff\ufffd]/g, "");
+    const latexSymbols = [
+      [/\$\\pm\$/g, "±"],
+      [/\$\\times\$/g, "×"],
+      [/\$\\cdot\$/g, "·"],
+      [/\$\\mu\$/g, "μ"],
+      [/\$\\alpha\$/g, "α"],
+      [/\$\\beta\$/g, "β"],
+      [/\$\\gamma\$/g, "γ"],
+      [/\$\\delta\$/g, "δ"],
+      [/\$\\Delta\$/g, "Δ"],
+      [/\$\\sigma\$/g, "σ"],
+      [/\$\\kappa\$/g, "κ"],
+      [/\$\\lambda\$/g, "λ"],
+      [/\$\\tau\$/g, "τ"],
+      [/\$\\omega\$/g, "ω"],
+      [/\$\\Omega\$/g, "Ω"],
+      [/\$\\dagger\$/g, "†"],
+      [/\$\\ddagger\$/g, "‡"],
+      [/\$\\le\$/g, "≤"],
+      [/\$\\ge\$/g, "≥"],
+      [/\$\\approx\$/g, "≈"],
+      [/\$\\neq\$/g, "≠"],
+      [/\$\\sim\$/g, "~"],
+      [/\$\\AA\$/g, "Å"],
+      [/\$\\circ\$/g, "°"],
+      [/\$\^\{([^}]+)\}\$/g, "<sup>$1</sup>"],
+      [/\$_\{([^}]+)\}\$/g, "<sub>$1</sub>"],
+      [/\$\^([0-9+\-†‡*,]+)\$/g, "<sup>$1</sup>"],
+      [/\$_([0-9A-Za-z]+)\$/g, "<sub>$1</sub>"],
+    ];
+    for (const [re, rep] of latexSymbols) {
+      s = s.replace(re, rep);
+    }
+    return s;
+  }
+
+  /**
+   * Tokenize translated prose / AI Q&A text into structured DOM tokens so HTML tags
+   * (<sup>, <sub>, <i>, <em>, <b>, <strong>, <code>), Markdown (**bold**, *italic*, `code`),
+   * Figure references, and Literature citations render cleanly with zero raw markup or PUA garble (XSS-safe).
    */
   function tokenizeSidebarProse(rawText) {
-    // Strip any stale PUA PDF math glyph garbage (e.g. from older caches)
-    const clean = String(rawText || "").replace(/[\ue000-\uf8ff\ufffd]/g, "");
+    const clean = normalizeInlineSymbols(rawText);
     const tokens = [];
-    // Combined regex:
-    // 1) <sup>...</sup> or <sub>...</sub>
-    // 2) Figure references (Extended Data Fig. N, Supplementary Fig. N, Fig. N, Figure N, 图 N, 附图 N) — never matches Table
-    // 3) Literature citations: [1], [1, 2], [12–15], [1,3-5], (Author et al., 2020), (Author & Coauthor, 2019; ...), （Author et al., 2020）
+    // Order matters: HTML tags & Markdown spans first, then Figure refs, then Literature citations
     const combinedRe =
-      /(<(sup|sub)>([^<]{1,24})<\/\2>)|(\b(?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?(?:Figures?|Figs?\.?)\s*[S]?\d+[A-Za-z]?(?:\s*[-–—,]\s*[A-Za-z0-9]+)*|(?:延伸数据图|补充图|附图|图)\s*[S]?\d+[A-Za-z]?)|(\[\s*\d+(?:\s*[-–—,;\s]+\d+)*\s*\]|[（(][^（）()]{2,90}?(?:et\s+al\.?|等人|\b(?:19|20)\d{2}[a-z]?)[^（）()]{0,60}?[）)])/gi;
+      /(<(sup|sub|i|em|b|strong|code)>([\s\S]{1,160}?)<\/\2>)|(\*\*((?:(?!\*\*)[^\n]){1,240}?)\*\*)|(`([^`\n]{1,120}?)`)|((?<![A-Za-z0-9*])\*([^*\n]{1,120}?)\*(?![A-Za-z0-9*]))|(\b(?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?(?:Figures?|Figs?\.?)\s*[S]?\d+[A-Za-z]?(?:\s*[-–—,]\s*[A-Za-z0-9]+)*|(?:延伸数据图|补充图|附图|图)\s*[S]?\d+[A-Za-z]?)|(\[\s*\d+(?:\s*[-–—,;\s]+\d+)*\s*\]|[（(][^（）()]{2,90}?(?:et\s+al\.?|等人|\b(?:19|20)\d{2}[a-z]?)[^（）()]{0,60}?[）)])/gi;
 
     let lastIdx = 0;
     let m;
@@ -66,11 +104,25 @@
         tokens.push({ type: "text", value: clean.slice(lastIdx, m.index) });
       }
       if (m[1]) {
-        tokens.push({ type: m[2].toLowerCase(), value: m[3] });
+        const tag = m[2].toLowerCase();
+        const mapped = tag === "i" ? "em" : tag === "b" ? "strong" : tag;
+        tokens.push({ type: mapped, value: m[3] });
       } else if (m[4]) {
-        tokens.push({ type: "figref", value: m[4] });
-      } else if (m[5]) {
-        tokens.push({ type: "citeref", value: m[5] });
+        tokens.push({ type: "strong", value: m[5] });
+      } else if (m[6]) {
+        tokens.push({ type: "code", value: m[7] });
+      } else if (m[8]) {
+        // Avoid turning "*P < 0.05" or lone leading asterisk into italic
+        const inner = m[9];
+        if (/^\s|\s$/.test(inner)) {
+          tokens.push({ type: "text", value: m[8] });
+        } else {
+          tokens.push({ type: "em", value: inner });
+        }
+      } else if (m[10]) {
+        tokens.push({ type: "figref", value: m[10] });
+      } else if (m[11]) {
+        tokens.push({ type: "citeref", value: m[11] });
       }
       lastIdx = combinedRe.lastIndex;
     }
@@ -91,19 +143,98 @@
     return false;
   }
 
-  function appendFormattedProse(doc, targetEl, rawText) {
+  function appendFormattedProse(doc, targetEl, rawText, depth = 0) {
     const tokens = tokenizeSidebarProse(rawText);
     for (const tok of tokens) {
       if (tok.type === "text") {
         targetEl.appendChild(doc.createTextNode(tok.value));
-      } else if (tok.type === "sup" || tok.type === "sub") {
-        targetEl.appendChild(el(doc, tok.type, {}, tok.value));
+      } else if (tok.type === "sup" || tok.type === "sub" || tok.type === "code") {
+        // Allow nested <sup>/<sub> inside <code> (e.g. `ATFS-1<sup>1–100</sup>::GFP`)
+        if (tok.type === "code" && depth < 2 && /<(?:sup|sub)>/i.test(tok.value)) {
+          const node = el(doc, "code", {});
+          appendFormattedProse(doc, node, tok.value, depth + 1);
+          targetEl.appendChild(node);
+        } else {
+          targetEl.appendChild(el(doc, tok.type, {}, tok.value));
+        }
+      } else if (tok.type === "strong" || tok.type === "em") {
+        const node = el(doc, tok.type, {});
+        if (depth < 2) {
+          appendFormattedProse(doc, node, tok.value, depth + 1);
+        } else {
+          node.textContent = tok.value;
+        }
+        targetEl.appendChild(node);
       } else if (tok.type === "figref") {
         targetEl.appendChild(el(doc, "span", { className: "ag-inline-figref", title: "图片引用" }, tok.value));
       } else if (tok.type === "citeref") {
         targetEl.appendChild(el(doc, "span", { className: "ag-inline-citeref", title: "参考文献引用" }, tok.value));
       }
     }
+  }
+
+  /**
+   * Render multi-line Markdown / academic AI answers (headings, bullet/numbered lists, paragraphs,
+   * bold, italic gene names, inline code, sup/sub, Figure refs) into clean XSS-safe XHTML DOM nodes.
+   */
+  function renderRichMarkdownInto(doc, container, rawText) {
+    const lines = String(rawText || "").replace(/\r\n/g, "\n").split("\n");
+    let currentList = null;
+    let currentListType = null;
+
+    const flushList = () => {
+      if (currentList) {
+        container.appendChild(currentList);
+        currentList = null;
+        currentListType = null;
+      }
+    };
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        flushList();
+        continue;
+      }
+      const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+      if (headingMatch) {
+        flushList();
+        const hTag = headingMatch[1].length <= 2 ? "h4" : "h5";
+        const hEl = el(doc, hTag, { className: "ag-md-h" });
+        appendFormattedProse(doc, hEl, headingMatch[2]);
+        container.appendChild(hEl);
+        continue;
+      }
+      const ulMatch = trimmed.match(/^[-*•]\s+(.+)$/);
+      if (ulMatch) {
+        if (currentListType !== "ul") {
+          flushList();
+          currentList = el(doc, "ul", { className: "ag-md-list" });
+          currentListType = "ul";
+        }
+        const li = el(doc, "li", {});
+        appendFormattedProse(doc, li, ulMatch[1]);
+        currentList.appendChild(li);
+        continue;
+      }
+      const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
+      if (olMatch) {
+        if (currentListType !== "ol") {
+          flushList();
+          currentList = el(doc, "ol", { className: "ag-md-list" });
+          currentListType = "ol";
+        }
+        const li = el(doc, "li", {});
+        appendFormattedProse(doc, li, olMatch[1]);
+        currentList.appendChild(li);
+        continue;
+      }
+      flushList();
+      const pEl = el(doc, "p", { className: "ag-md-p" });
+      appendFormattedProse(doc, pEl, trimmed);
+      container.appendChild(pEl);
+    }
+    flushList();
   }
 
   function el(doc, tag, attrs = {}, text = "") {
@@ -755,7 +886,9 @@
       if (alignment.postSummary && !q && !pf) {
         const sumCard = el(doc, "div", { className: "ag-summary-card" });
         sumCard.appendChild(el(doc, "h4", {}, "文末汇报总结与核心要点"));
-        sumCard.appendChild(el(doc, "div", { className: "ag-pre-wrap" }, alignment.postSummary));
+        const sumBody = el(doc, "div", { className: "ag-md-body" });
+        renderRichMarkdownInto(doc, sumBody, alignment.postSummary);
+        sumCard.appendChild(sumBody);
         listEl.appendChild(sumCard);
       }
     };
@@ -905,7 +1038,9 @@
         }
 
         card.appendChild(el(doc, "div", { className: "ag-qa-q" }, "Q：" + turn.question));
-        card.appendChild(el(doc, "div", { className: "ag-qa-a" }, turn.answer));
+        const ansDiv = el(doc, "div", { className: "ag-qa-a ag-md-body" });
+        renderRichMarkdownInto(doc, ansDiv, turn.answer || "");
+        card.appendChild(ansDiv);
         list.appendChild(card);
       }
     }

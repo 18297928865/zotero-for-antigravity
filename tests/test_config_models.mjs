@@ -149,6 +149,17 @@ test("sidebar-ui tokenizeSidebarProse separates Figure refs, Literature citation
   assert.ok(tokens.some((t) => t.type === "citeref" && t.value === "(Takahashi et al., 2017)"));
   assert.ok(!tokens.some((t) => t.type === "figref" && t.value.includes("Table")));
   assert.ok(!tokens.some((t) => t.value.includes("\uf8f8")));
+
+  // Verify inline HTML (<sup>, <i>) and Markdown (**bold**, *italic*, `code`) render cleanly with zero raw markup
+  const richTokens = agSidebar.SidebarUI.tokenizeSidebarProse(
+    "在 *atfs-1(tm4525)* 中，**391 个依赖 *atfs-1***，使用 `lon(RNAi)` 敲低后 UPR<sup>mt</sup> 与 <i>MFN2</i>（Fig. 1D）"
+  );
+  assert.ok(richTokens.some((t) => t.type === "em" && t.value === "atfs-1(tm4525)"));
+  assert.ok(richTokens.some((t) => t.type === "strong" && t.value.includes("391")));
+  assert.ok(richTokens.some((t) => t.type === "code" && t.value === "lon(RNAi)"));
+  assert.ok(richTokens.some((t) => t.type === "sup" && t.value === "mt"));
+  assert.ok(richTokens.some((t) => t.type === "em" && t.value === "MFN2"));
+  assert.ok(!richTokens.some((t) => t.type === "text" && /<sup>|<i>|\*\*|`/i.test(t.value)));
 });
 
 test("MemoryManager and Translator keep Main PDF and Extended Data PDF caches and attachments completely independent", () => {

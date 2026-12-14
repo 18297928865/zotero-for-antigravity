@@ -1,3 +1,4 @@
+@charset "UTF-8";
 /* Zotero for Antigravity - Lightweight Native-Adaptive Sidebar CSS (Full Hover & Click Feedback) */
 .ag-root {
   display: flex;
@@ -448,8 +449,47 @@
 }
 
 .ag-qa-a {
-  white-space: pre-wrap;
   word-break: break-word;
+  line-height: 1.62;
+}
+
+.ag-md-body .ag-md-p {
+  margin: 0 0 6px;
+}
+
+.ag-md-body .ag-md-p:last-child,
+.ag-md-body .ag-md-list:last-child {
+  margin-bottom: 0;
+}
+
+.ag-md-body .ag-md-h {
+  margin: 8px 0 4px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #2563eb;
+}
+
+.ag-md-body .ag-md-list {
+  margin: 0 0 6px;
+  padding-left: 18px;
+}
+
+.ag-md-body .ag-md-list li {
+  margin: 2px 0;
+}
+
+.ag-md-body code,
+.ag-trans-zh code {
+  font-family: Consolas, "Cascadia Mono", Menlo, monospace;
+  font-size: 0.9em;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.14);
+}
+
+.ag-md-body em,
+.ag-trans-zh em {
+  font-style: italic;
 }
 
 .ag-thumb-row {
