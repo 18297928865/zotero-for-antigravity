@@ -80,6 +80,24 @@
     return false;
   }
 
+  // Catches mid-paragraph fused broken-line joins (e.g. "when ATFS-1 canTo examine", "in theThe")
+  // Explicitly ignores legitimate biomedical camelCase like mRNA/cDNA/siRNA/kDa/mNeon/pH/qPCR/eGFP/iPSC
+  const EN_MID_FUSED_WORD_RE =
+    /\b(?:can|could|will|would|shall|should|may|might|must|the|and|for|with|from|into|onto|that|this|these|those|when|where|which|while|whose|have|has|had|were|was|are|been|being|not|but|also|than|then|their|there|they|such|both|each|more|most|some|only|even|very|after|before|under|over|between|through|during|without|within|because|however|although|whereas|therefore|thus|here|still|just)(?:The|To|In|Of|For|With|From|As|At|By|On|We|It|Our|This|That|These|Those|However|Although|Whereas|Because|During|After|Before|When|Where|While|Thus|Therefore|Indeed|Moreover|Furthermore|Next|Here|All|Both|Each|Many|Most|Some|Such|Since|Although|Despite|Instead|Finally|Taken)\b/;
+
+  function hasSpuriousChineseEllipsis(en, zh) {
+    const z = stripHtmlTags(zh);
+    const e = String(en || "");
+    if (!/(?:……|\.{3,}|…)/.test(z)) return false;
+    // Allow ellipsis only if the English original actually contained an ellipsis
+    if (/(?:\.{3,}|…)/.test(e)) return false;
+    return true;
+  }
+
+  function hasMidParagraphFusedWord(en) {
+    return EN_MID_FUSED_WORD_RE.test(String(en || ""));
+  }
+
   function isChineseRightTruncated(zh) {
     const s = stripHtmlTags(zh);
     if (!s) return false;
@@ -117,6 +135,12 @@
       }
       if (isChineseRightTruncated(zh)) {
         issues.push({ code: "zh_truncated_end", message: "中文段尾疑似残缺/截断（悬空“的。”/连词或未闭合括号）" });
+      }
+      if (hasSpuriousChineseEllipsis(en, zh)) {
+        issues.push({ code: "zh_spurious_ellipsis", message: "中文段中出现原文不存在的省略号（疑似原文漏行或翻译中断）" });
+      }
+      if (hasMidParagraphFusedWord(en)) {
+        issues.push({ code: "en_mid_fused_word", message: "英文段中存在跨栏断词粘连（疑似中间漏行）" });
       }
       // Severe omission check for substantial body paragraphs (>120 English chars)
       if (!para.isCaption && en.length >= 120 && zh.length < Math.max(18, Math.floor(en.length * 0.14))) {
@@ -292,6 +316,8 @@
     isEnglishRightTruncated,
     isChineseLeftTruncated,
     isChineseRightTruncated,
+    hasSpuriousChineseEllipsis,
+    hasMidParagraphFusedWord,
     checkSingleParagraph,
     detectSplitSentencePairs,
     auditTranslatedParagraphs,

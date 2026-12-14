@@ -122,33 +122,57 @@
   }
 
   /**
-   * Partition paragraphs into minimal holistic macro-batches ONLY if the paper exceeds `maxChunkChars` (default 95,000).
-   * For 99% of academic papers, this returns 1 single whole-paper batch (zero fragmentation!).
+   * Determine whether the selected translation provider/model supports multimodal vision inputs.
    */
-  function buildHolisticBatches(paragraphs, maxChunkChars = 95000) {
+  function isVisionModelEnabled(settings, options = {}) {
+    if (!settings || settings.aiNativeVisionMode === false) return false;
+    const providerId = options.providerId || settings.activeTranslateProviderId || "antigravity";
+    const provider = NS.Config.getProvider(settings, providerId);
+    if (!provider) return false;
+    if (provider.type === "antigravity" || provider.type === "gemini" || provider.type === "anthropic") {
+      return true;
+    }
+    const modelId = options.model || settings.activeTranslateModel || provider.selectedModel || "";
+    const modelObj = (provider.models || []).find((m) => m.id === modelId);
+    if (modelObj && modelObj.vision === false) return false;
+    if (/deepseek-(?:chat|reasoner)/i.test(modelId)) return false;
+    return true;
+  }
+
+  /**
+   * Partition paragraphs into minimal holistic macro-batches ONLY if the paper exceeds `maxChunkChars` (default 95,000)
+   * OR (in AI-Native Visual Mode) exceeds `maxPagesPerBatch` rendered pages so vision inputs stay crisp and fast.
+   */
+  function buildHolisticBatches(paragraphs, maxChunkChars = 95000, maxPagesPerBatch = 10) {
     const totalChars = paragraphs.reduce((acc, p) => acc + (p.text || "").length + 12, 0);
-    if (totalChars <= maxChunkChars) {
+    const uniquePages = new Set(paragraphs.map((p) => p.page).filter(Boolean));
+    if (totalChars <= maxChunkChars && (!maxPagesPerBatch || uniquePages.size <= maxPagesPerBatch)) {
       return [paragraphs];
     }
 
     const batches = [];
     let current = [];
     let currentChars = 0;
+    let currentPages = new Set();
 
     for (let i = 0; i < paragraphs.length; i++) {
       const p = paragraphs[i];
       const len = (p.text || "").length + 12;
+      const nextPageCount = p.page && !currentPages.has(p.page) ? currentPages.size + 1 : currentPages.size;
+      const pageOverflow = maxPagesPerBatch > 0 && nextPageCount > maxPagesPerBatch;
       const shouldSplit =
         current.length > 0 &&
-        ((p.isHeading && currentChars >= maxChunkChars * 0.65) || currentChars + len > maxChunkChars);
+        (pageOverflow || (p.isHeading && currentChars >= maxChunkChars * 0.65) || currentChars + len > maxChunkChars);
 
       if (shouldSplit) {
         batches.push(current);
         current = [];
         currentChars = 0;
+        currentPages = new Set();
       }
       current.push(p);
       currentChars += len;
+      if (p.page) currentPages.add(p.page);
     }
     if (current.length > 0) batches.push(current);
     return batches;
@@ -162,7 +186,7 @@
     return headings.length > 0 ? headings.join("\n") : "(Single continuous document)";
   }
 
-  function buildBatchPrompt({ batch, batchIndex, totalBatches, title, outline, layoutLabel, presetPrompt, glossaryHint, prevContextPairs }) {
+  function buildBatchPrompt({ batch, batchIndex, totalBatches, title, outline, layoutLabel, hasPageImages, rawPageContext, presetPrompt, glossaryHint, prevContextPairs }) {
     const formattedParas = batch
       .map((p) => {
         const tag = p.isHeading ? "HEADING" : p.isCaption ? "CAPTION" : "PARA";
@@ -171,7 +195,7 @@
       })
       .join("\n\n");
 
-    const systemPrompt = [
+    const systemParts = [
       "你是一位严谨的学术文献逐字翻译专家，服务于博士生组会文献精读与汇报。",
       "【用户自定义翻译要求】",
       presetPrompt,
@@ -182,19 +206,38 @@
       "3. 保留所有 Figure / Fig. / Extended Data Fig. / Supplementary Fig. / Table 引用编号（如 Fig. 1a、Extended Data Fig. 2）。",
       "4. 专业符号、受体亚型、统计量与基因名请使用纯净 Unicode 或 HTML <sup>/<sub>/<i>（如 5-HT<sub>2A</sub>、UPR<sup>mt</sup>、<i>hsp-16</i>、±、μM、Å、K<sub>i</sub>、EC<sub>50</sub>），严禁输出原始 LaTeX `$...$` 代码、裸露 Markdown 星号（如 *hsp-16*、**加粗**）或反引号。",
       "5. 仔细推敲英文嵌套比较结构、否定对照结构（rather than A in X, we observed B）与指代关系，确保中文句法清晰无歧义。",
-      "6. 如果个别段落中残存了无意义的页眉、页脚、PMC/Europe PMC/bioRxiv 手稿水印或孤立坐标数字，请直接跳过不要翻译，也绝对不要输出“（页眉）”之类的标注。",
-    ].join("\n");
+      "6. 如果个别段落中残存了无意义的页眉、页脚、作者单位脚注、相邻杂志文章片段或孤立图内文字，请仅输出 `[Pxxxx] [SKIP]`，系统会自动剔除，绝对不要翻译也不要输出“（页眉）”之类标注。",
+    ];
+
+    if (hasPageImages) {
+      systemParts.push(
+        "",
+        "【AI 原生原页视觉对照纠错指令（最高优先级）】",
+        "7. 本次请求同时附带了原论文每一页的高清原页渲染图。翻译每个 `[Pxxxx]` 时，请直接对照原页图像核验真实排版与完整英文原文：",
+        "   - 若 PDF 文本层存在漏行、跨栏断词粘连（如 `canTo`）、连字符残缺、或字体编码失真（如把原图中的 `μg/ml` 误提成 `mg/ml`、丢失上下标），请直接依据原页图像上的完整原文补全纠正后再逐字翻译，严禁输出省略号 `……` 跳过残缺句子！",
+        "   - 若某段中间混入了作者单位脚注或页眉，请自动剥离杂项，仅保留并流畅翻译完整正文。"
+      );
+    }
+
+    const systemPrompt = systemParts.join("\n");
 
     const userParts = [
       `论文标题：${title}`,
       layoutLabel ? `已自动识别的原文排版方式：${layoutLabel}（系统将在译文 HTML 中保持原文分栏与图表原位，请严格按 [Pxxxx] 逐段忠实翻译，不要打乱、合并或重排段落顺序）。` : "",
+      hasPageImages
+        ? "已附带本批次对应页面的原版 PDF 渲染图，请像直接阅读原 PDF 一样对照原页图像核验每一段文字后再逐字翻译。"
+        : "",
       totalBatches > 1
         ? `当前为超长论文的宏观连贯译段第 ${batchIndex + 1}/${totalBatches} 部分（请严格结合全文大纲、前文衔接语境与已确立术语表保持全文风格与译名 100% 统一）。`
         : "以下为整篇论文清洗核验后的完整正文，请通读全文后一次性从头到尾逐段精确翻译，保持全文术语与语境完全连贯。",
       "",
       "【全文章节大纲】",
       outline,
-    ].filter((x, idx) => idx === 0 || x !== "" || idx === 3);
+    ].filter((x, idx) => idx === 0 || x !== "" || idx === 4);
+
+    if (rawPageContext) {
+      userParts.push("", "【未删减原页完整文本参考（仅用于在某段疑似漏行时补全原句，请勿重复输出）】", rawPageContext);
+    }
 
     if (glossaryHint) {
       userParts.push("", "【前文已确立术语表（全文必须保持译名一致）】", glossaryHint);
@@ -376,6 +419,7 @@
     const rawItemTitle = (parentItem.getField && parentItem.getField("title")) || "";
     const isLikelySupplementPdf = /(?:extended\s+data|supplementary|supplemental|appendix|si\b)/i.test(pdfLabel);
 
+    const useVision = isVisionModelEnabled(settings, options);
     const parsed = await NS.Bridge.invokeBridge({
       action: "parse-pdf",
       pdfPath,
@@ -383,6 +427,9 @@
       expectedTitle: isLikelySupplementPdf ? "" : rawItemTitle,
       extractFigures: preset.embedFigures !== false,
       figureDpi: Number(settings.figureDpi || 150),
+      renderPages: useVision && options.renderPages !== false,
+      pageRenderDpi: 110,
+      maxRenderedPages: 16,
       skipReferences: preset.skipReferences !== false,
       skipBackmatter: preset.skipBackmatter !== false,
     });
@@ -462,11 +509,20 @@
             }，合并断段 ${rep.mergedContinuations || 0}）`
           : "";
 
-      const batches = buildHolisticBatches(parsed.paragraphs, Number(settings.maxChunkChars || 95000));
+      const pageImageByNum = new Map();
+      for (const pi of parsed.pageImages || []) {
+        if (pi && pi.page && pi.path) pageImageByNum.set(Number(pi.page), pi.path);
+      }
+      const visionActive = isVisionModelEnabled(settings, options) && pageImageByNum.size > 0;
+      const batches = buildHolisticBatches(
+        parsed.paragraphs,
+        Number(settings.maxChunkChars || 95000),
+        visionActive ? 10 : 0
+      );
       const outline = buildPaperOutline(parsed.paragraphs);
 
       updateProgress(
-        `2/5 已识别原文排版：${layoutLabel}；共 ${parsed.paragraphs.length} 段正文与 ${parsed.figures.length} 张插图${cleanedNotice}，开始${
+        `2/5 已识别原文排版：${layoutLabel}${visionActive ? ` · AI 原生视觉对照（${pageImageByNum.size} 页原图）` : ""}；共 ${parsed.paragraphs.length} 段正文与 ${parsed.figures.length} 张插图${cleanedNotice}，开始${
           batches.length === 1 ? "整篇一次性" : ` ${batches.length} 段宏观连贯`
         }翻译...`
       );
@@ -477,10 +533,30 @@
       let usedModel = "";
       let usedProvider = "";
 
+      const getBatchPageImages = (paraList, includeNextPage = false) => {
+        if (!visionActive) return [];
+        const pNums = new Set();
+        for (const p of paraList) {
+          if (p.page) {
+            pNums.add(Number(p.page));
+            if (includeNextPage) pNums.add(Number(p.page) + 1);
+          }
+        }
+        const imgs = [];
+        for (const num of Array.from(pNums).sort((a, b) => a - b)) {
+          const pPath = pageImageByNum.get(num);
+          if (pPath) imgs.push(pPath);
+        }
+        return imgs.slice(0, 12);
+      };
+
       for (let bIdx = 0; bIdx < batches.length; bIdx++) {
         const batch = batches[bIdx];
+        const batchImages = getBatchPageImages(batch, false);
         if (batches.length > 1) {
-          updateProgress(`2/5 正在翻译宏观段落组 ${bIdx + 1}/${batches.length}（携带全文大纲与衔接语境）...`);
+          updateProgress(
+            `2/5 正在翻译宏观段落组 ${bIdx + 1}/${batches.length}（${batchImages.length > 0 ? `对照 ${batchImages.length} 页原图 + ` : ""}全文大纲与衔接语境）...`
+          );
         }
         const { systemPrompt, prompt } = buildBatchPrompt({
           batch,
@@ -489,6 +565,7 @@
           title: paperTitle,
           outline,
           layoutLabel,
+          hasPageImages: batchImages.length > 0,
           presetPrompt: preset.prompt,
           glossaryHint,
           prevContextPairs,
@@ -500,6 +577,7 @@
           model: options.model,
           systemPrompt,
           prompt,
+          imagePaths: batchImages,
         });
 
         usedModel = res.model || usedModel;
@@ -518,6 +596,7 @@
             .filter((p) => translatedMap.has(p.id))
             .slice(-3)
             .map((p) => ({ en: p.text, zh: translatedMap.get(p.id) }));
+          const missImages = getBatchPageImages(missing, false);
           const contReq = buildBatchPrompt({
             batch: missing,
             batchIndex: bIdx,
@@ -525,6 +604,7 @@
             title: paperTitle,
             outline,
             layoutLabel,
+            hasPageImages: missImages.length > 0,
             presetPrompt: preset.prompt,
             glossaryHint: glossaryHint || extractGlossarySnippet(doneTail),
             prevContextPairs: doneTail,
@@ -535,6 +615,7 @@
             model: options.model,
             systemPrompt: contReq.systemPrompt,
             prompt: contReq.prompt,
+            imagePaths: missImages,
           });
           const contMap = parseTaggedTranslation(contRes.text, missing);
           for (const [k, v] of contMap.entries()) {
@@ -553,23 +634,28 @@
         }
       }
 
-      // Build complete aligned paragraphs (carrying exact original PDF layout geometry)
-      let alignedParagraphs = parsed.paragraphs.map((p) => ({
-        id: p.id,
-        page: p.page,
-        section: p.section,
-        column: p.column || "full",
-        bandIndex: Number.isFinite(Number(p.bandIndex)) ? Number(p.bandIndex) : 0,
-        subBandIndex: Number.isFinite(Number(p.subBandIndex)) ? Number(p.subBandIndex) : 0,
-        blockRole: p.blockRole || (p.isHeading ? "heading-1" : p.isCaption ? "caption" : "body"),
-        fontScale: p.fontScale || 1.0,
-        isBold: Boolean(p.isBold),
-        isHeading: Boolean(p.isHeading),
-        isCaption: Boolean(p.isCaption),
-        figureLabel: p.figureLabel || null,
-        en: p.text,
-        zh: translatedMap.get(p.id) || p.text,
-      }));
+      // Build complete aligned paragraphs (carrying exact original PDF layout geometry, dropping any AI-marked [SKIP] chrome!)
+      let alignedParagraphs = parsed.paragraphs
+        .filter((p) => {
+          const zh = String(translatedMap.get(p.id) || "").trim();
+          return !/^\[SKIP\]$/i.test(zh);
+        })
+        .map((p) => ({
+          id: p.id,
+          page: p.page,
+          section: p.section,
+          column: p.column || "full",
+          bandIndex: Number.isFinite(Number(p.bandIndex)) ? Number(p.bandIndex) : 0,
+          subBandIndex: Number.isFinite(Number(p.subBandIndex)) ? Number(p.subBandIndex) : 0,
+          blockRole: p.blockRole || (p.isHeading ? "heading-1" : p.isCaption ? "caption" : "body"),
+          fontScale: p.fontScale || 1.0,
+          isBold: Boolean(p.isBold),
+          isHeading: Boolean(p.isHeading),
+          isCaption: Boolean(p.isCaption),
+          figureLabel: p.figureLabel || null,
+          en: p.text,
+          zh: translatedMap.get(p.id) || p.text,
+        }));
 
       // Mandatory Step 3/5: Per-paragraph post-translation sentence integrity & split-sentence audit + auto-repair
       let integrityReport = null;
@@ -615,10 +701,22 @@
               const repairBatch = toRepair.map((p) => ({
                 id: p.id,
                 page: p.page,
+                column: p.column,
                 isHeading: p.isHeading,
                 isCaption: p.isCaption,
                 text: p.en,
               }));
+              const repairImages = getBatchPageImages(toRepair, true);
+              const rawPagesMap = parsed.rawPageTexts || {};
+              const repairPageNums = Array.from(
+                new Set(toRepair.flatMap((p) => (p.page ? [Number(p.page), Number(p.page) + 1] : [])))
+              ).sort((a, b) => a - b);
+              const rawPageContext = repairPageNums
+                .map((num) => (rawPagesMap[String(num)] ? `[第 ${num} 页未删减原文]\n${rawPagesMap[String(num)]}` : ""))
+                .filter(Boolean)
+                .join("\n\n")
+                .slice(0, 14000);
+
               const repairPromptObj = buildBatchPrompt({
                 batch: repairBatch,
                 batchIndex: 0,
@@ -626,9 +724,11 @@
                 title: paperTitle,
                 outline,
                 layoutLabel,
+                hasPageImages: repairImages.length > 0,
+                rawPageContext,
                 presetPrompt:
                   preset.prompt +
-                  "\n\n【强制完整性修复指令】以下段落是经过断句合并与完整性复检后需要修复的分段。请严格逐字完整翻译每一段，确保每段首尾句子语义完整、括号成对闭合、绝不截断句子或遗漏末尾成分。",
+                  "\n\n【强制原页自愈修复指令】以下段落检测到段首/段尾残缺、段中省略号（……）或断词粘连。请务必直接对照附带的原页图像与未删减原页文本，补全缺失的英文原句后再完整逐字翻译，严禁使用省略号跳过任何内容！",
                 glossaryHint,
                 prevContextPairs: [],
               });
@@ -638,6 +738,7 @@
                 model: options.model,
                 systemPrompt: repairPromptObj.systemPrompt,
                 prompt: repairPromptObj.prompt,
+                imagePaths: repairImages,
               });
               const repairedMap = parseTaggedTranslation(repairRes.text, repairBatch);
               for (const p of alignedParagraphs) {
@@ -717,6 +818,7 @@
         pageCount: parsed.pageCount,
         layoutProfile,
         articleBoundary: parsed.articleBoundary || null,
+        aiNativeVisionUsed: visionActive,
         preserveOriginalLayout: settings.preserveOriginalLayout !== false,
         skippedSections: parsed.skippedSections || [],
         paragraphs: alignedParagraphs,

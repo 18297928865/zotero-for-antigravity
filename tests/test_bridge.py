@@ -641,6 +641,66 @@ class TestAntigravityBridge(unittest.TestCase):
                 avg_luma = sum((r + g + b) / 3.0 for r, g, b in pixels) / max(len(pixels), 1)
                 self.assertGreater(avg_luma, 248.0, f"Cutout caption area was not cleanly masked white (avg_luma={avg_luma:.1f})")
 
+    def test_tight_margin_top_column_prose_preserved_and_page_images_rendered(self):
+        """Reproduce exact Science p.4 bug: col-2 top continuation at y=39..69 containing ATFS-1 & Fig. 3
+        must NEVER be falsely deleted as a header, affiliation footnote must be removed, and renderPages must produce WebP page images."""
+        import pymupdf as fitz
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_path = Path(tmpdir) / "science_tight_margin.pdf"
+            doc = fitz.open()
+            pg = doc.new_page(width=594, height=756)
+            # Col 1 ending mid-word "can-"
+            pg.insert_textbox(
+                fitz.Rect(36, 40, 202, 260),
+                "Mutating the NLS in ATFS-1 lacking the MTS prevented hsp-60pr::gfp expression, indicating that when ATFS-1 can-",
+                fontsize=9,
+            )
+            # Col 2 top 3 lines sitting at y=39..70 (inside top 9.5%!) containing digits "ATFS-1" and "Fig. 3"
+            rc = pg.insert_textbox(
+                fitz.Rect(214, 39, 380, 88),
+                "not be imported into mitochondria, ATFS-1 requires the NLS for UPRmt activation (Fig. 3, C and D).",
+                fontsize=8.5,
+            )
+            self.assertGreaterEqual(rc, 0)
+            pg.insert_textbox(
+                fitz.Rect(214, 92, 380, 220),
+                "To examine the physiological role of ATFS-1 during mitochondrial dysfunction, we raised wild-type worms.",
+                fontsize=9,
+            )
+            # Col 3 normal prose + small-font affiliation footnote near bottom (must be stripped!)
+            pg.insert_textbox(
+                fitz.Rect(392, 40, 558, 220),
+                "The presence of a NLS and a MTS allows the cell to monitor global mitochondrial import efficiency.",
+                fontsize=9,
+            )
+            pg.insert_textbox(
+                fitz.Rect(392, 660, 558, 705),
+                "1Cell Biology Program, Memorial Sloan-Kettering Cancer Center, New York, NY 10065, USA.",
+                fontsize=7.5,
+            )
+            doc.save(str(pdf_path))
+            doc.close()
+
+            res = run_bridge(
+                {
+                    "action": "parse-pdf",
+                    "pdfPath": str(pdf_path),
+                    "outputDir": str(Path(tmpdir) / "out_tm"),
+                    "extractFigures": False,
+                    "renderPages": True,
+                }
+            )
+            self.assertTrue(res["ok"], res)
+            joined = "\n".join(p["text"] for p in res["paragraphs"])
+            self.assertIn("when ATFS-1 cannot be imported into mitochondria", joined)
+            self.assertIn("requires the NLS for UPRmt activation (Fig. 3, C and D).", joined)
+            self.assertNotIn("canTo", joined)
+            self.assertNotIn("Sloan-Kettering", joined)
+            self.assertEqual(len(res.get("pageImages") or []), 1)
+            self.assertTrue(Path(res["pageImages"][0]["path"]).is_file())
+            self.assertIn("1", res.get("rawPageTexts") or {})
+
 
 if __name__ == "__main__":
     unittest.main()

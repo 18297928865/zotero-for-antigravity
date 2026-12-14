@@ -800,6 +800,7 @@
     if (alignment.layoutProfile && alignment.layoutProfile.layoutLabel) {
       const ab = alignment.articleBoundary || {};
       const trimTags = [];
+      if (alignment.aiNativeVisionUsed) trimTags.push("AI 原页视觉对照");
       if (ab.trimmedBeforeTitleCount > 0) trimTags.push(`已剔除标题前他文 ${ab.trimmedBeforeTitleCount} 段`);
       if (ab.trimmedAfterArticle) trimTags.push("已截断引用后他文");
       panel.appendChild(

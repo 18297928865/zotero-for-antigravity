@@ -113,6 +113,9 @@ var ZoteroAntigravityPrefs = (function () {
     $("ag-figure-dpi").value = String(s.figureDpi || 150);
     $("ag-max-chunk-chars").value = String(s.maxChunkChars || 95000);
     $("ag-python-path").value = s.pythonPath || "";
+    if ($("ag-ai-native-vision")) {
+      $("ag-ai-native-vision").checked = s.aiNativeVisionMode !== false;
+    }
     if ($("ag-preserve-original-layout")) {
       $("ag-preserve-original-layout").checked = s.preserveOriginalLayout !== false;
     }
@@ -361,6 +364,9 @@ var ZoteroAntigravityPrefs = (function () {
       s.figureDpi = Math.max(96, Math.min(300, Number($("ag-figure-dpi").value || 150)));
       s.maxChunkChars = Math.max(10000, Math.min(200000, Number($("ag-max-chunk-chars").value || 95000)));
       s.pythonPath = $("ag-python-path").value.trim();
+      if ($("ag-ai-native-vision")) {
+        s.aiNativeVisionMode = $("ag-ai-native-vision").checked;
+      }
       if ($("ag-preserve-original-layout")) {
         s.preserveOriginalLayout = $("ag-preserve-original-layout").checked;
       }

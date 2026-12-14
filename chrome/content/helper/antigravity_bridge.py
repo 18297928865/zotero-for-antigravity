@@ -324,6 +324,8 @@ HEADER_FOOTER_LINE_RE = re.compile(
     r"|(?:HHS\s+Public\s+Access(?:\s+|$))+"
     r"|(?:PMC\s+Author\s+Manuscript(?:\s+|$))+"
     r"|.*Author\s+manuscript;\s*available\s+in\s+PMC.*"
+    r"|.*\bVOL\s+\d+\s+SCIENCE\b.*"
+    r"|.*\bwww\.sciencemag\.org\b.*"
     r"|[A-Z][A-Za-z\-]+(?:\s+et\s+al\.?)?\s+Page\s+\d+\s*$"
     r"|Page\s+\d+(?:\s+of\s+\d+)?\s*$"
     r"|(?:bioRxiv|medRxiv)\s+preprint.*"
@@ -414,11 +416,31 @@ def _detect_repeated_running_chrome(doc: Any, fitz_mod: Any) -> tuple[set[str], 
 FOOTNOTE_AFFILIATION_RE = re.compile(
     r"^(?:"
     r"\d+\s*(?:Department|Institute|Center|Centre|School|Faculty|Division|Laboratory|Lab\b|University|College|Hospital|Howard\s+Hughes|Max\s+Planck|MRC\b).*"
-    r"|[✉*†‡§]\s*(?:e-?mail|correspond|present\s+address|these\s+authors\s+contributed).*"
+    r"|[✉*†‡§]\s*(?:e-?mail|correspond|present\s+address|these\s+authors\s+contributed|to\s+whom\s+correspondence).*"
     r"|\d+\s*These\s+authors\s+contributed\s+equally.*"
     r")$",
     re.I,
 )
+
+
+def _is_affiliation_footnote_block(text: str, max_font: float, median_font: float, y0: float, ph: float) -> bool:
+    """Detect small-font author affiliation / correspondence footnotes cleanly without touching normal prose."""
+    if FOOTNOTE_AFFILIATION_RE.match(text):
+        return True
+    # Small-font numbered affiliation footnote (e.g., "1Cell Biology Program, Memorial Sloan-Kettering Cancer Center, New York, NY 10065, USA.")
+    if (
+        max_font > 0
+        and max_font <= median_font * 0.92
+        and y0 >= ph * 0.55
+        and len(text) <= 420
+        and re.match(r"^\s*(?:\d+|[*†‡§✉])\s*[A-Z]", text)
+        and re.search(
+            r"\b(?:University|Institute|Cancer\s+Center|Medical\s+Center|Medical\s+College|Center|Centre|College|Hospital|Department|Laboratory|School\s+of|Program|Clinic|Foundation|USA|UK|Germany|China|Japan|France|Canada|Switzerland)\b",
+            text,
+        )
+    ):
+        return True
+    return False
 
 # Pure numeric / statistical star / axis-tick / single-letter panel-label noise
 PURE_NOISE_RE = re.compile(
@@ -1450,10 +1472,14 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
 
     extract_figures = bool(payload.get("extractFigures", True))
     figure_dpi = int(payload.get("figureDpi", 150))
+    render_pages = bool(payload.get("renderPages", False))
+    page_render_dpi = int(payload.get("pageRenderDpi", 110))
+    max_rendered_pages = int(payload.get("maxRenderedPages", 16))
     skip_refs = bool(payload.get("skipReferences", True))
     skip_backmatter = bool(payload.get("skipBackmatter", True))
     expected_title = str(payload.get("expectedTitle") or "").strip()
     expected_title_tokens = _tokenize_title_for_match(expected_title) if len(expected_title) >= 8 else []
+    pages_dir = output_dir / "pages"
 
     if importlib.util.find_spec("pymupdf") is None and importlib.util.find_spec("fitz") is None:
         return _parse_pdf_fallback_pypdf(pdf_path, skip_refs=skip_refs, skip_backmatter=skip_backmatter)
@@ -1520,6 +1546,8 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
 
         paragraphs: list[dict[str, Any]] = []
         figures: list[dict[str, Any]] = []
+        page_images: list[dict[str, Any]] = []
+        raw_page_texts: dict[str, str] = {}
         skipped_sections: list[dict[str, Any]] = []
         page_layouts: list[dict[str, Any]] = []
         seen_fig_labels: set[str] = set()
@@ -1628,6 +1656,31 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
             page_layout_info["medianFont"] = round(median_font, 2)
             page_layouts.append(page_layout_info)
             page_graphics = _collect_graphic_rects(page, fitz)
+
+            # Save 100% unfiltered raw page text (for lossless self-healing / AI reference)
+            raw_page_texts[str(page_num)] = "\n".join(b["text"] for b in ordered_blocks)
+
+            # Optionally render compact high-legibility WebP page image for AI-Native Visual Translation Mode
+            if render_pages and len(page_images) < max_rendered_pages:
+                ext_pg = ".webp" if importlib.util.find_spec("PIL") is not None else ".png"
+                pg_img_path = pages_dir / f"page_{page_num:02d}{ext_pg}"
+                pg_dims = _crop_and_save_figure(
+                    page,
+                    page.rect,
+                    pg_img_path,
+                    dpi=page_render_dpi,
+                    max_width=1024,
+                    fitz_mod=fitz,
+                )
+                if pg_dims:
+                    page_images.append(
+                        {
+                            "page": page_num,
+                            "path": str(pg_img_path),
+                            "width": pg_dims[0],
+                            "height": pg_dims[1],
+                        }
+                    )
 
             # Build figure-interior text exclusion zones & exclusive nearest-graphic assignment per caption
             caption_entries: list[tuple[int, Any, str]] = []
@@ -1738,7 +1791,8 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                 bbox = blk["bbox"]
                 y0, y1 = bbox[1], bbox[3]
 
-                # 1. Strip running headers, footers, cross-page watermarks, rotated margin banners, and footnotes
+                # 1. Strip ONLY provably safe running headers/footers, cross-page watermarks, rotated margin banners, and footnotes.
+                # NEVER blindly drop top/bottom body prose simply for containing a digit (e.g. Science tight top margin with ATFS-1 / Fig. 3)!
                 exact_key = re.sub(r"\s+", " ", text.strip().lower())
                 sig = _normalize_repeat_signature(text)
                 if (
@@ -1749,11 +1803,15 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                 ):
                     stats["removedHeaderFooter"] += 1
                     continue
-                if (y1 <= ph * 0.095 or y0 >= ph * 0.90) and len(text) < 180:
-                    if re.search(r"(?:\||doi\.org|Vol\s+\d+|©|Nature|Science|Cell|PMC|Manuscript|Page\s+\d+|\b\d{1,5}\b)", text, re.I):
+                if (y1 <= ph * 0.055 or y0 >= ph * 0.945) and len(text) < 140:
+                    if re.match(r"^\s*\d{1,5}\s*$", text) or re.search(
+                        r"(?:\||doi\.org|Vol\.?\s+\d+|©|www\.\S+|Page\s+\d+|ISSN\s+\d)",
+                        text,
+                        re.I,
+                    ):
                         stats["removedHeaderFooter"] += 1
                         continue
-                if FOOTNOTE_AFFILIATION_RE.match(text):
+                if _is_affiliation_footnote_block(text, blk["maxFont"], median_font, y0, ph):
                     stats["removedHeaderFooter"] += 1
                     continue
 
@@ -2054,6 +2112,8 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
             "articleBoundary": article_boundary_info,
             "paragraphs": paragraphs,
             "figures": figures,
+            "pageImages": page_images,
+            "rawPageTexts": raw_page_texts,
             "skippedSections": skipped_sections,
             "extractionReport": {
                 **stats,

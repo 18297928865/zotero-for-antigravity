@@ -152,7 +152,8 @@
     maxCachedPapersInRam: 2,
     figureDpi: 150,
     maxChunkChars: 95000, // Whole paper in 1 single holistic pass for 99% of academic papers (zero fragmentation!)
-    preserveOriginalLayout: true, // Automatically detect & mirror the original PDF's layout (single/two-column & exact figure placement)
+    aiNativeVisionMode: true, // Send rendered PDF page images alongside text so multimodal AI verifies every line directly against original pages!
+    preserveOriginalLayout: true, // Automatically detect & mirror the original PDF's layout (single/two/three-column & exact figure placement)
     autoAttachTranslation: true,
     providers: DEFAULT_PROVIDERS,
     presets: DEFAULT_PRESETS,

@@ -115,3 +115,30 @@ test("Passes clean, complete translated paragraphs with 0 issues", () => {
   assert.equal(audit.issueParagraphCount, 0);
   assert.equal(audit.splitPairCount, 0);
 });
+
+test("Detects mid-paragraph spurious ellipsis ('表明当 ATFS-1 能够…… 为了研究') and fused broken words ('canTo')", () => {
+  const brokenMid = {
+    id: "P0013",
+    page: 4,
+    isHeading: false,
+    isCaption: false,
+    en: "Mutating the NLS prevented expression, indicating that when ATFS-1 canTo examine the physiological role of ATFS-1 during stress, we raised wild-type worms.",
+    zh: "突变 NLS 阻止了表达，表明当 ATFS-1 能够…… 为了研究 ATFS-1 在应激期间的生理作用，我们培养了野生型线虫。",
+  };
+  const res = IC.checkSingleParagraph(brokenMid);
+  assert.equal(res.ok, false);
+  const codes = res.issues.map((x) => x.code);
+  assert.ok(codes.includes("zh_spurious_ellipsis"));
+  assert.ok(codes.includes("en_mid_fused_word"));
+
+  // Legitimate biomedical camelCase like mRNA/cDNA/siRNA/mNeon must NOT trigger false positives
+  const legitBio = {
+    id: "P0014",
+    page: 4,
+    isHeading: false,
+    isCaption: false,
+    en: "We quantified mRNA and cDNA levels using qPCR in cells expressing mNeon and eGFP fusion constructs.",
+    zh: "我们利用 qPCR 定量检测了表达 mNeon 与 eGFP 融合构建体细胞中的 mRNA 与 cDNA 水平。",
+  };
+  assert.equal(IC.checkSingleParagraph(legitBio).ok, true);
+});
