@@ -129,10 +129,16 @@
 
   /**
    * Compress & import an image natively for Zotero Notes, returning its attachment key & dimensions.
+   * NOTE: Zotero 7-10's `Zotero.Attachments.importEmbeddedImage({ blob, parentItemID })` requires:
+   *   1) A genuine DOM `Blob` (with `.type`, `.size`, `.slice()`)
+   *   2) `parentItemID` set to the NOTE item's ID (not the parent regular paper item's ID!)
    */
-  async function importImageForNote(parentItem, imageFilePath, label = "image") {
+  async function importImageForNote(targetNoteItem, imageFilePath, label = "image") {
     if (!imageFilePath || !(await IOUtils.exists(imageFilePath))) {
       throw new Error("图片文件不存在：" + imageFilePath);
+    }
+    if (!targetNoteItem || !targetNoteItem.id) {
+      throw new Error("缺少目标笔记对象，无法导入内嵌图片。");
     }
 
     const tmpDir = PathUtils.join(NS.MemoryManager.getBaseCacheDir(), "tmp");
@@ -164,19 +170,22 @@
 
     try {
       let att = null;
-      const mime = NS.AIClient.guessMimeType(finalPath);
-      if (Zotero.Attachments && typeof Zotero.Attachments.importEmbeddedImage === "function") {
+      const mime = (NS.AIClient && NS.AIClient.guessMimeType(finalPath)) || "image/png";
+      const win = typeof Zotero !== "undefined" && Zotero.getMainWindow ? Zotero.getMainWindow() : null;
+      const BlobCtor = (win && win.Blob) || (typeof Blob !== "undefined" ? Blob : null);
+
+      if (Zotero.Attachments && typeof Zotero.Attachments.importEmbeddedImage === "function" && BlobCtor) {
+        const bytes = await IOUtils.read(finalPath);
+        const blob = new BlobCtor([bytes], { type: mime });
         att = await Zotero.Attachments.importEmbeddedImage({
-          libraryID: parentItem.libraryID,
-          parentItemID: parentItem.id,
-          file: finalPath,
-          contentType: mime,
+          blob,
+          parentItemID: targetNoteItem.id,
         });
       }
       if (!att) {
         att = await Zotero.Attachments.importFromFile({
-          libraryID: parentItem.libraryID,
-          parentItemID: parentItem.id,
+          libraryID: targetNoteItem.libraryID,
+          parentItemID: targetNoteItem.parentID || targetNoteItem.id,
           file: finalPath,
           title: `[图片笔记] ${safeLabel}`,
         });
@@ -228,7 +237,9 @@
    * Create or append an Image Note (embedded image + optional title/caption + source page).
    */
   async function addImageNote(parentItem, { imagePath, caption, title, page, targetNoteId }) {
-    const imported = await importImageForNote(parentItem, imagePath, title || "image_note");
+    const noteTitle = title ? `<h2>[图片笔记] ${escapeHtml(title)}</h2>` : `<h2>[图片笔记] ${escapeHtml((parentItem.getField && parentItem.getField("title")) || "")}</h2>`;
+    const note = await getOrCreateNote(parentItem, targetNoteId || "new", targetNoteId && targetNoteId !== "new" ? "" : noteTitle);
+    const imported = await importImageForNote(note, imagePath, title || "image_note");
     const dimAttrs =
       imported.width && imported.height
         ? ` width="${Math.min(imported.width, 720)}"`
@@ -240,8 +251,6 @@
     const capHtml = caption ? markdownToNoteHtml(caption) : "";
     const timeHtml = `<p><em>记录于 ${escapeHtml(new Date().toLocaleString())} · Zotero for Antigravity 图片笔记</em></p>`;
 
-    const noteTitle = title ? `<h2>[图片笔记] ${escapeHtml(title)}</h2>` : `<h2>[图片笔记] ${escapeHtml(parentItem.getField("title") || "")}</h2>`;
-    const note = await getOrCreateNote(parentItem, targetNoteId || "new", targetNoteId && targetNoteId !== "new" ? "" : noteTitle);
     await appendHtmlToNote(note, `<hr>${heading}${imgHtml}${capHtml}${timeHtml}`);
     return note;
   }
@@ -250,6 +259,13 @@
    * Save a single Q&A turn into a Zotero child note (including quote & attached images).
    */
   async function saveQATurnToNote(parentItem, turn, targetNoteId = "new") {
+    const paperTitle = (parentItem.getField && parentItem.getField("title")) || "文献问答笔记";
+    const note = await getOrCreateNote(
+      parentItem,
+      targetNoteId,
+      targetNoteId === "new" ? `<h1>[AI 问答笔记] ${escapeHtml(paperTitle)}</h1>` : ""
+    );
+
     const parts = ["<hr>"];
     parts.push(`<h3>Q：${escapeHtml(turn.question || "")}</h3>`);
     if (turn.selectedText) {
@@ -262,7 +278,7 @@
 
     for (const imgPath of turn.imagePaths || []) {
       if (await IOUtils.exists(imgPath)) {
-        const imported = await importImageForNote(parentItem, imgPath, "qa_fig");
+        const imported = await importImageForNote(note, imgPath, "qa_fig");
         parts.push(`<p><img data-attachment-key="${escapeHtml(imported.attachmentKey)}" alt="QA Figure"></p>`);
       }
     }
@@ -274,12 +290,6 @@
       )}）</em></p>`
     );
 
-    const paperTitle = (parentItem.getField && parentItem.getField("title")) || "文献问答笔记";
-    const note = await getOrCreateNote(
-      parentItem,
-      targetNoteId,
-      targetNoteId === "new" ? `<h1>[AI 问答笔记] ${escapeHtml(paperTitle)}</h1>` : ""
-    );
     await appendHtmlToNote(note, parts.join("\n"));
     return note;
   }
@@ -343,9 +353,11 @@
       }
     }
 
+    const note = await getOrCreateNote(parentItem, targetNoteId, "");
+
     const imgFragments = [];
     for (let i = 0; i < uniqueImages.length; i++) {
-      const imported = await importImageForNote(parentItem, uniqueImages[i], `synth_fig_${i + 1}`);
+      const imported = await importImageForNote(note, uniqueImages[i], `synth_fig_${i + 1}`);
       imgFragments.push(
         `<p><img data-attachment-key="${escapeHtml(imported.attachmentKey)}" alt="附图 ${i + 1}"></p>`
       );
@@ -362,7 +374,6 @@
       .filter(Boolean)
       .join("\n");
 
-    const note = await getOrCreateNote(parentItem, targetNoteId, "");
     await appendHtmlToNote(note, bodyHtml);
     return { note, synthesizedText: res.text, model: res.model };
   }

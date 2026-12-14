@@ -217,3 +217,80 @@ test("MemoryManager and Translator keep Main PDF and Extended Data PDF caches an
   assert.equal(Tr.findExistingTranslationAttachment(parentItem, "PDF_EXT").key, "TR_EXT");
   assert.equal(Tr.getSourcePdfKeyFromTranslation(extTrans), "PDF_EXT");
 });
+
+test("NotesService.addImageNote passes a real Blob (with .type) and note.id to Zotero.Attachments.importEmbeddedImage", async () => {
+  let capturedImportArgs = null;
+  let savedNoteHtml = "";
+
+  class MockZoteroItem {
+    constructor(type) {
+      this.type = type;
+      this.id = 9001;
+      this.key = "NOTE9001";
+      this._html = "";
+    }
+    setNote(html) {
+      this._html = html;
+      savedNoteHtml = html;
+    }
+    getNote() {
+      return this._html;
+    }
+    async saveTx() {
+      return this.id;
+    }
+  }
+
+  const ctx = vm.createContext({
+    globalThis: undefined,
+    Blob,
+    Uint8Array,
+    PathUtils: { join: (...parts) => parts.join("/") },
+    IOUtils: {
+      exists: async () => true,
+      read: async () => new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+      remove: async () => {},
+    },
+    Zotero: {
+      Item: MockZoteroItem,
+      Items: { get: () => null },
+      getMainWindow: () => ({ Blob }),
+      Attachments: {
+        importEmbeddedImage: async (params) => {
+          capturedImportArgs = params;
+          assert.ok(params.blob, "blob must be defined");
+          assert.equal(params.blob.type, "image/png");
+          assert.ok(params.blob.size > 0);
+          return { id: 9002, key: "EMB_IMG_KEY" };
+        },
+      },
+    },
+  });
+  ctx.globalThis = ctx;
+  ctx.ZoteroAntigravity = {
+    MemoryManager: {
+      getBaseCacheDir: () => "/tmp/ag-cache",
+      ensureDir: async () => {},
+    },
+    Bridge: {
+      invokeBridge: async () => ({ ok: false }),
+    },
+    AIClient: {
+      guessMimeType: () => "image/png",
+    },
+  };
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "chrome/content/modules/notes-service.js"), "utf8"), ctx);
+
+  const parentItem = { id: 100, libraryID: 1, getField: () => "Test Paper" };
+  const note = await ctx.ZoteroAntigravity.NotesService.addImageNote(parentItem, {
+    imagePath: "/tmp/fig1.png",
+    title: "Fig. 1",
+    caption: "Mitochondrial import schematic",
+    page: 2,
+  });
+
+  assert.equal(note.id, 9001);
+  assert.ok(capturedImportArgs);
+  assert.equal(capturedImportArgs.parentItemID, 9001, "Embedded image parentItemID must be the Note ID, not parent paper ID");
+  assert.ok(savedNoteHtml.includes('data-attachment-key="EMB_IMG_KEY"'));
+});
