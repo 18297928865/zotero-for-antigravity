@@ -180,7 +180,7 @@
       "1. 必须忠于原文逐字翻译每一个编号段落，严禁合并、省略、改写或总结正文内容，严禁在正文段落之间穿插总结、评论或批判审计。",
       "2. 严格保留每个段落的原始编号标签 `[Pxxxx]` 独占一行或位于段首，紧跟对应中文译文，便于系统做 1:1 精确原文对齐。",
       "3. 保留所有 Figure / Fig. / Extended Data Fig. / Supplementary Fig. / Table 引用编号（如 Fig. 1a、Extended Data Fig. 2）。",
-      "4. 专业符号、受体亚型、统计量请使用纯净 Unicode 或 HTML <sup>/<sub>（如 5-HT<sub>2A</sub>、±、μM、Å、K<sub>i</sub>、EC<sub>50</sub>），严禁输出原始 LaTeX `$...$` 代码或乱码符号。",
+      "4. 专业符号、受体亚型、统计量与基因名请使用纯净 Unicode 或 HTML <sup>/<sub>/<i>（如 5-HT<sub>2A</sub>、UPR<sup>mt</sup>、<i>hsp-16</i>、±、μM、Å、K<sub>i</sub>、EC<sub>50</sub>），严禁输出原始 LaTeX `$...$` 代码、裸露 Markdown 星号（如 *hsp-16*、**加粗**）或反引号。",
       "5. 仔细推敲英文嵌套比较结构、否定对照结构（rather than A in X, we observed B）与指代关系，确保中文句法清晰无歧义。",
       "6. 如果个别段落中残存了无意义的页眉、页脚、PMC/Europe PMC/bioRxiv 手稿水印或孤立坐标数字，请直接跳过不要翻译，也绝对不要输出“（页眉）”之类的标注。",
     ].join("\n");
@@ -778,6 +778,63 @@
     }
   }
 
+  /**
+   * Re-render the self-contained translated HTML attachment directly from local cached alignment.json
+   * + local extracted figure files (0 AI calls, instant refresh after renderer/layout upgrades!).
+   */
+  async function rerenderTranslationAttachment(item, options = {}) {
+    const { parentItem, pdfAttachment } = resolveParentAndPdf(item, options.pdfAttachmentKey || null);
+    if (!parentItem) {
+      throw new Error("未找到对应的文献条目。");
+    }
+    const paperKey = parentItem.key;
+    const pdfKey = (options.pdfAttachmentKey || (pdfAttachment && pdfAttachment.key)) || null;
+    const alignment = await NS.MemoryManager.loadAlignment(paperKey, pdfKey);
+    if (!alignment || !Array.isArray(alignment.paragraphs) || alignment.paragraphs.length === 0) {
+      throw new Error("未找到本地已缓存的译文数据，请先执行一次全文翻译。");
+    }
+
+    const settings = NS.Config.loadSettings();
+    const cacheKey = NS.MemoryManager.makeCacheKey(paperKey, pdfKey);
+    const cacheDir = await NS.MemoryManager.getPaperCacheDir(cacheKey);
+
+    const figuresForHtml = [];
+    for (const fig of alignment.figures || []) {
+      let dataUri = "";
+      if (fig.imagePath && (await IOUtils.exists(fig.imagePath))) {
+        const b64 = await NS.AIClient.readFileAsBase64(fig.imagePath);
+        const mime = NS.AIClient.guessMimeType(fig.imagePath);
+        dataUri = `data:${mime};base64,${b64}`;
+      }
+      figuresForHtml.push({ ...fig, dataUri });
+    }
+
+    const paperTitle = alignment.title || (parentItem.getField && parentItem.getField("title")) || "Untitled";
+    const allPdfs = listPdfAttachments(parentItem);
+    const pdfLabel = alignment.pdfLabel || (pdfAttachment ? getAttachmentDisplayName(pdfAttachment) : "");
+    const attachBaseName = allPdfs.length > 1 && pdfLabel ? pdfLabel.replace(/\.pdf$/i, "") : paperTitle;
+
+    const htmlContent = NS.HtmlRenderer.renderTranslatedHtml({
+      title: paperTitle,
+      meta: {
+        parentItemKey: paperKey,
+        pdfAttachmentKey: pdfKey || alignment.pdfAttachmentKey || "",
+        model: alignment.model || "Antigravity",
+        providerId: alignment.providerId || "antigravity",
+        translatedAt: new Date(alignment.translatedAt || Date.now()).toLocaleString(),
+      },
+      layoutProfile: alignment.layoutProfile || null,
+      preserveOriginalLayout: settings.preserveOriginalLayout !== false,
+      paragraphs: alignment.paragraphs,
+      figures: figuresForHtml,
+      postSummary: alignment.postSummary || "",
+    });
+
+    await IOUtils.writeUTF8(PathUtils.join(cacheDir, "translation.html"), htmlContent);
+    const attachment = await attachTranslatedHtmlToZotero(parentItem, htmlContent, attachBaseName, pdfKey);
+    return { ok: true, attachment };
+  }
+
   NS.Translator = {
     TRANSLATION_TAG,
     SOURCE_PDF_TAG_PREFIX,
@@ -791,5 +848,6 @@
     parseTaggedTranslation,
     extractPaperForReview,
     translatePaperItem,
+    rerenderTranslationAttachment,
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

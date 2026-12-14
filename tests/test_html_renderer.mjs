@@ -23,8 +23,9 @@ const AG = loadModules([
   "chrome/content/modules/translator.js",
 ]);
 
-test("sanitizeAcademicProseToHtml eliminates raw LaTeX $ garble cleanly", () => {
-  const raw = "受体 5-HT$_{2A}$ 结合亲和力 K$_{i}$ = 12 $\\pm$ 0.5 $\\mu$M，距离 2.8 $\\AA$，作者$^{1,2,\\dagger}$";
+test("sanitizeAcademicProseToHtml eliminates raw LaTeX $ garble and Markdown/HTML italics cleanly", () => {
+  const raw =
+    "受体 5-HT$_{2A}$ 结合亲和力 K$_{i}$ = 12 $\\pm$ 0.5 $\\mu$M，距离 2.8 $\\AA$，作者$^{1,2,\\dagger}$，通过可诱导的 *hsp-16* 与诱导型*atfs-1(tm4525)*启动子表达 <i>MFN2</i>，**391 个依赖 *atfs-1***，N = 3，*P < 0.05";
   const html = AG.HtmlRenderer.sanitizeAcademicProseToHtml(raw);
   assert.ok(!html.includes("$"));
   assert.ok(html.includes("5-HT<sub>2A</sub>"));
@@ -33,6 +34,13 @@ test("sanitizeAcademicProseToHtml eliminates raw LaTeX $ garble cleanly", () => 
   assert.ok(html.includes("μM"));
   assert.ok(html.includes("Å"));
   assert.ok(html.includes("<sup>"));
+  assert.ok(html.includes("<em>hsp-16</em>"));
+  assert.ok(html.includes("<em>atfs-1(tm4525)</em>"));
+  assert.ok(html.includes("<em>MFN2</em>"));
+  assert.ok(html.includes("<strong>391 个依赖 <em>atfs-1</em></strong>"));
+  assert.ok(!html.includes("*hsp-16*"));
+  assert.ok(!html.includes("&lt;i&gt;"));
+  assert.ok(html.includes("*P &lt; 0.05"), "Statistical *P < 0.05 asterisk must remain intact");
 });
 
 test("renderTranslatedHtml links Figure & Extended Data Fig. refs without linking Table refs", () => {

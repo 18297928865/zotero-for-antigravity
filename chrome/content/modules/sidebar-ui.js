@@ -95,7 +95,7 @@
     const tokens = [];
     // Order matters: HTML tags & Markdown spans first, then Figure refs, then Literature citations
     const combinedRe =
-      /(<(sup|sub|i|em|b|strong|code)>([\s\S]{1,160}?)<\/\2>)|(\*\*((?:(?!\*\*)[^\n]){1,240}?)\*\*)|(`([^`\n]{1,120}?)`)|((?<![A-Za-z0-9*])\*([^*\n]{1,120}?)\*(?![A-Za-z0-9*]))|(\b(?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?(?:Figures?|Figs?\.?)\s*[S]?\d+[A-Za-z]?(?:\s*[-–—,]\s*[A-Za-z0-9]+)*|(?:延伸数据图|补充图|附图|图)\s*[S]?\d+[A-Za-z]?)|(\[\s*\d+(?:\s*[-–—,;\s]+\d+)*\s*\]|[（(][^（）()]{2,90}?(?:et\s+al\.?|等人|\b(?:19|20)\d{2}[a-z]?)[^（）()]{0,60}?[）)])/gi;
+      /(<(sup|sub|i|em|b|strong|code)>([\s\S]{1,160}?)<\/\2>)|(\*\*((?:(?!\*\*)[^\n]){1,240}?(?:\*(?=\*\*))?)\*\*)|(`([^`\n]{1,120}?)`)|((?<![A-Za-z0-9*])\*([^*\n]{1,120}?)\*(?![A-Za-z0-9*]))|(\b(?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?(?:Figures?|Figs?\.?)\s*[S]?\d+[A-Za-z]?(?:\s*[-–—,]\s*[A-Za-z0-9]+)*|(?:延伸数据图|补充图|附图|图)\s*[S]?\d+[A-Za-z]?)|(\[\s*\d+(?:\s*[-–—,;\s]+\d+)*\s*\]|[（(][^（）()]{2,90}?(?:et\s+al\.?|等人|\b(?:19|20)\d{2}[a-z]?)[^（）()]{0,60}?[）)])/gi;
 
     let lastIdx = 0;
     let m;
@@ -535,6 +535,36 @@
           "打开含图译文附件"
         )
       );
+      const rerenderBtn = el(
+        doc,
+        "button",
+        {
+          type: "button",
+          className: "ag-btn",
+          title: "利用本地缓存秒级重新渲染含图译文 HTML（应用最新斜体/富文本与原版排版修复，不消耗 AI）",
+          onClick: async () => {
+            rerenderBtn.disabled = true;
+            statusBar.style.display = "block";
+            statusBar.textContent = "正在用最新渲染器免 AI 重建含图译文 HTML 附件...";
+            try {
+              const res = await NS.Translator.rerenderTranslationAttachment(parentItem, {
+                pdfAttachmentKey: uiState.selectedPdfKey,
+              });
+              statusBar.textContent = "✓ 已免 AI 刷新译文 HTML 附件（已清除旧版星号并应用最新排版）！";
+              if (res && res.attachment && Zotero.Reader && Zotero.Reader.open) {
+                Zotero.Reader.open(res.attachment.id);
+              }
+              await renderCurrentView();
+            } catch (err) {
+              statusBar.textContent = "刷新失败：" + (err && err.message ? err.message : String(err));
+            } finally {
+              rerenderBtn.disabled = false;
+            }
+          },
+        },
+        "刷新译文排版(免AI)"
+      );
+      btnRow.appendChild(rerenderBtn);
     }
     controls.appendChild(btnRow);
 

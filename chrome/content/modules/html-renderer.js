@@ -72,7 +72,7 @@
       .replace(/<(?:i|em)>(.*?)<\/(?:i|em)>/gi, "§§EM_OPEN§§$1§§EM_CLOSE§§")
       .replace(/<(?:b|strong)>(.*?)<\/(?:b|strong)>/gi, "§§B_OPEN§§$1§§B_CLOSE§§")
       .replace(/<code>(.*?)<\/code>/gi, "§§CODE_OPEN§§$1§§CODE_CLOSE§§")
-      .replace(/\*\*((?:(?!\*\*)[^\n])+?)\*\*/g, "§§B_OPEN§§$1§§B_CLOSE§§")
+      .replace(/\*\*((?:(?!\*\*)[^\n])+?(?:\*(?=\*\*))?)\*\*/g, "§§B_OPEN§§$1§§B_CLOSE§§")
       .replace(/`([^`\n]+?)`/g, "§§CODE_OPEN§§$1§§CODE_CLOSE§§")
       .replace(/(?<![A-Za-z0-9*])\*([^*\s\n](?:[^*\n]*?[^*\s\n])?)\*(?![A-Za-z0-9*])/g, "§§EM_OPEN§§$1§§EM_CLOSE§§");
 
