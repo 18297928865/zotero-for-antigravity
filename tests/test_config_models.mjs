@@ -406,3 +406,14 @@ test("Disk-backed Collection Memory persists domain glossary & recent papers acr
   assert.equal(mergedA.recentPapersText, "");
   assert.equal(MM.getStats().hotAlignmentsInRam, 0);
 });
+
+test("preferences.xhtml is a valid Zotero XUL fragment (no <?xml?> prolog) and PrefsUI initializes cleanly", () => {
+  const xhtml = fs.readFileSync(path.join(ROOT, "chrome/content/preferences.xhtml"), "utf8");
+  assert.ok(!xhtml.trimStart().startsWith("<?xml"), "Zotero parseXULToFragment rejects <?xml?> prolog inside fragment");
+  assert.ok(xhtml.includes('onload="Zotero.Antigravity.PrefsUI.init(window)"'));
+  assert.ok(xhtml.includes('id="ag-qa-memory-turns"'));
+  assert.ok(xhtml.includes('id="ag-free-flow-mode"'));
+
+  const agPrefs = loadModules(["chrome/content/preferences.js"]);
+  assert.equal(typeof agPrefs.PrefsUI.init, "function");
+});

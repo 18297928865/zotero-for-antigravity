@@ -113,6 +113,7 @@ function loadPluginModules(rootURI) {
     "chrome/content/modules/notes-service.js",
     "chrome/content/modules/reader-hooks.js",
     "chrome/content/modules/sidebar-ui.js",
+    "chrome/content/preferences.js",
   ];
 
   for (const relPath of moduleFiles) {
@@ -559,12 +560,12 @@ async function startup({ id, rootURI }) {
     // ignore
   }
 
-  // Register Preferences Pane
+  // Register Preferences Pane (preferences.js is preloaded with explicit UTF-8 onto Zotero.Antigravity.PrefsUI)
   if (Zotero.PreferencePanes && Zotero.PreferencePanes.register) {
     registeredPrefPaneID = await Zotero.PreferencePanes.register({
       pluginID,
       src: chromeBase + "preferences.xhtml",
-      scripts: [chromeBase + "preferences.js"],
+      scripts: [],
       stylesheets: [chromeBase + "preferences.css"],
       label: "Antigravity",
       image: chromeBase + "icons/antigravity.svg",

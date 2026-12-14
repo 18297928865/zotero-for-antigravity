@@ -1,58 +1,64 @@
-/* global Zotero, document */
+/* global Zotero */
 /**
  * Zotero for Antigravity - Preferences Pane Controller
+ * Loaded via bootstrap.js with explicit UTF-8 encoding and exposed at Zotero.Antigravity.PrefsUI.
  */
-var ZoteroAntigravityPrefs = (function () {
+(function (globalScope) {
   "use strict";
 
+  const NS = (globalScope.ZoteroAntigravity = globalScope.ZoteroAntigravity || {});
+
   function ns() {
-    return Zotero.Antigravity;
+    return (typeof Zotero !== "undefined" && Zotero.Antigravity) || NS;
   }
 
-  function $(id) {
-    return document.getElementById(id);
-  }
-
-  function populateProviderSelect(selectEl, providers, selectedId) {
-    selectEl.replaceChildren();
-    for (const p of providers) {
-      const opt = document.createElementNS("http://www.w3.org/1999/xhtml", "option");
-      opt.value = p.id;
-      opt.textContent = p.name + (p.enabled || p.type === "antigravity" ? "" : " (未启用)");
-      if (p.id === selectedId) opt.selected = true;
-      selectEl.appendChild(opt);
+  function createController(doc) {
+    function $(id) {
+      return doc ? doc.getElementById(id) : null;
     }
-  }
 
-  function populateModelSelect(selectEl, provider, selectedModel) {
-    selectEl.replaceChildren();
-    const models = (provider && provider.models) || [];
-    if (models.length === 0) {
-      const opt = document.createElementNS("http://www.w3.org/1999/xhtml", "option");
-      opt.value = selectedModel || "";
-      opt.textContent = selectedModel || "（请先点击检查/刷新模型列表）";
-      selectEl.appendChild(opt);
-      return;
-    }
-    let found = false;
-    for (const m of models) {
-      const opt = document.createElementNS("http://www.w3.org/1999/xhtml", "option");
-      opt.value = m.id;
-      opt.textContent = (m.isNew ? "[NEW] " : "") + (m.name && m.name !== m.id ? `${m.id} — ${m.name}` : m.id);
-      if (m.id === selectedModel) {
-        opt.selected = true;
-        found = true;
+    function populateProviderSelect(selectEl, providers, selectedId) {
+      if (!selectEl) return;
+      selectEl.replaceChildren();
+      for (const p of providers) {
+        const opt = doc.createElementNS("http://www.w3.org/1999/xhtml", "option");
+        opt.value = p.id;
+        opt.textContent = p.name + (p.enabled || p.type === "antigravity" ? "" : " (未启用)");
+        if (p.id === selectedId) opt.selected = true;
+        selectEl.appendChild(opt);
       }
-      selectEl.appendChild(opt);
     }
-    if (!found && selectedModel) {
-      const opt = document.createElementNS("http://www.w3.org/1999/xhtml", "option");
-      opt.value = selectedModel;
-      opt.textContent = selectedModel;
-      opt.selected = true;
-      selectEl.appendChild(opt);
+
+    function populateModelSelect(selectEl, provider, selectedModel) {
+      if (!selectEl) return;
+      selectEl.replaceChildren();
+      const models = (provider && provider.models) || [];
+      if (models.length === 0) {
+        const opt = doc.createElementNS("http://www.w3.org/1999/xhtml", "option");
+        opt.value = selectedModel || "";
+        opt.textContent = selectedModel || "（请先点击检查/刷新模型列表）";
+        selectEl.appendChild(opt);
+        return;
+      }
+      let found = false;
+      for (const m of models) {
+        const opt = doc.createElementNS("http://www.w3.org/1999/xhtml", "option");
+        opt.value = m.id;
+        opt.textContent = (m.isNew ? "[NEW] " : "") + (m.name && m.name !== m.id ? `${m.id} — ${m.name}` : m.id);
+        if (m.id === selectedModel) {
+          opt.selected = true;
+          found = true;
+        }
+        selectEl.appendChild(opt);
+      }
+      if (!found && selectedModel) {
+        const opt = doc.createElementNS("http://www.w3.org/1999/xhtml", "option");
+        opt.value = selectedModel;
+        opt.textContent = selectedModel;
+        opt.selected = true;
+        selectEl.appendChild(opt);
+      }
     }
-  }
 
   function renderAll() {
     const AG = ns();
@@ -100,7 +106,7 @@ var ZoteroAntigravityPrefs = (function () {
     const prevPresetId = presetSel.value || s.activePresetId;
     presetSel.replaceChildren();
     for (const p of s.presets) {
-      const opt = document.createElementNS("http://www.w3.org/1999/xhtml", "option");
+      const opt = doc.createElementNS("http://www.w3.org/1999/xhtml", "option");
       opt.value = p.id;
       opt.textContent = p.name + (p.id === s.activePresetId ? "（默认）" : "");
       if (p.id === prevPresetId) opt.selected = true;
@@ -434,10 +440,27 @@ var ZoteroAntigravityPrefs = (function () {
     });
   }
 
-  return {
-    init() {
-      renderAll();
-      bindEvents();
-    },
-  };
-})();
+    return { renderAll, bindEvents };
+  }
+
+  function init(win) {
+    try {
+      const doc = (win && win.document) || (typeof document !== "undefined" ? document : null);
+      if (!doc) return;
+      const pane = doc.getElementById("zotero-antigravity-prefpane");
+      const ctrl = createController(doc);
+      ctrl.renderAll();
+      if (!pane || pane.getAttribute("data-ag-bound") !== "1") {
+        ctrl.bindEvents();
+        if (pane) pane.setAttribute("data-ag-bound", "1");
+      }
+    } catch (err) {
+      if (typeof Zotero !== "undefined" && Zotero.logError) {
+        Zotero.logError(err);
+      }
+    }
+  }
+
+  NS.PrefsUI = { init };
+  globalScope.ZoteroAntigravityPrefs = NS.PrefsUI;
+})(typeof globalThis !== "undefined" ? globalThis : this);

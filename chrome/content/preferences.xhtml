@@ -1,5 +1,4 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<vbox id="zotero-antigravity-prefpane" onload="ZoteroAntigravityPrefs.init()" xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul" xmlns:html="http://www.w3.org/1999/xhtml">
+<vbox id="zotero-antigravity-prefpane" onload="Zotero.Antigravity.PrefsUI.init(window)" xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul" xmlns:html="http://www.w3.org/1999/xhtml">
   <html:div class="ag-pref-wrap">
     <html:h2 class="ag-pref-title">Zotero for Antigravity 插件设置</html:h2>
     <html:p class="ag-pref-sub">默认调用本机 Antigravity（CLI / Python SDK），并支持扩展 Gemini、OpenAI、DeepSeek、Claude、Ollama 等任意 AI API。</html:p>
@@ -177,7 +176,7 @@
       </html:div>
       <html:label class="ag-field ag-mt">
         <html:span>个人自定义强制术语与翻译风格偏好（每行一条，翻译与边栏问答均最高优先级生效）</html:span>
-        <html:textarea id="ag-custom-glossary" rows="4" placeholder="例如：\nimport efficiency => 导入效率\nUPRmt => 线粒体未折叠蛋白反应（UPRmt）\n保留关键基因名斜体，中文表述力求学术自然流畅"></html:textarea>
+        <html:textarea id="ag-custom-glossary" rows="4" placeholder="例如：&#10;import efficiency → 导入效率&#10;UPRmt → 线粒体未折叠蛋白反应（UPRmt）&#10;保留关键基因名斜体，中文表述力求学术自然流畅"></html:textarea>
       </html:label>
       <html:div class="ag-row ag-mt">
         <html:button type="button" id="ag-btn-save-memory" class="ag-btn ag-btn-primary">保存规则与记忆设置</html:button>
