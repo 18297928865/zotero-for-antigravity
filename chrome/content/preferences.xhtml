@@ -149,8 +149,14 @@
 
     <!-- 4. Academic Rules Sync, Cross-Paper Collection Memory & Multi-Turn Q&A -->
     <html:section class="ag-card">
-      <html:h3>4. 学术翻译规则同步、跨文献记忆与多轮问答</html:h3>
+      <html:h3>4. AI 原生全页直译 v3.0、学术规则同步与跨文献记忆</html:h3>
       <html:div class="ag-row">
+        <html:label class="ag-inline-chk">
+          <html:input type="checkbox" id="ag-ai-first-pure-vision" />
+          <html:span>AI 原生全页直译引擎 v3.0（推荐 · 默认开启：直接发 PDF 原页图按 Word 模式全文直译，完全不用 Python 猜正文/图注/页眉/断句，译后再自动识别排版、插图回填与中英对齐；无视觉能力 API 自动回退）</html:span>
+        </html:label>
+      </html:div>
+      <html:div class="ag-row ag-mt">
         <html:label class="ag-inline-chk">
           <html:input type="checkbox" id="ag-sync-global-rules" />
           <html:span>自动同步本机 Antigravity 全局翻译与批判性审稿规范（~/.gemini/config/rules/AGENTS.md，默认开启）</html:span>
@@ -159,7 +165,7 @@
       <html:div class="ag-row ag-mt">
         <html:label class="ag-inline-chk">
           <html:input type="checkbox" id="ag-free-flow-mode" />
-          <html:span>自由长文直译模式（类 Word 无 [Pxxxx] 编号一气呵成自然翻译 + 本地按图注锚点自动回填双向对齐与原版排版）</html:span>
+          <html:span>旧版纯文本回退时启用自由长文直译模式（仅在关闭 v3.0 或使用无视觉第三方 API 时生效）</html:span>
         </html:label>
       </html:div>
       <html:div class="ag-row ag-mt">
@@ -169,6 +175,10 @@
         </html:label>
       </html:div>
       <html:div class="ag-grid-2 ag-mt">
+        <html:label class="ag-field">
+          <html:span>AI 全页直译单批页数（默认 8 页；≤ 10 页整篇一次直译，支持 4–12）</html:span>
+          <html:input type="number" id="ag-ai-first-pages-per-batch" min="4" max="12" />
+        </html:label>
         <html:label class="ag-field">
           <html:span>边栏 AI 问答连续对话记忆轮数（默认 20 轮；设为 0 表示单轮独立问答；支持 0–100）</html:span>
           <html:input type="number" id="ag-qa-memory-turns" min="0" max="100" />

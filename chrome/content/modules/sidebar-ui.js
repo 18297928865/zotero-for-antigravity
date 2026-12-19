@@ -800,8 +800,12 @@
     if (alignment.layoutProfile && alignment.layoutProfile.layoutLabel) {
       const ab = alignment.articleBoundary || {};
       const trimTags = [];
-      if (alignment.aiNativeVisionUsed) trimTags.push("AI 原页视觉对照");
-      if (alignment.freeFlowMode) trimTags.push("自由长文直译");
+      if (alignment.aiFirstPureVisionUsed) {
+        trimTags.push("AI 原生全页直译 v3.0");
+      } else {
+        if (alignment.aiNativeVisionUsed) trimTags.push("AI 原页视觉对照");
+        if (alignment.freeFlowMode) trimTags.push("自由长文直译");
+      }
       if (alignment.syncedGlobalRules) trimTags.push("已同步全局规则");
       if (Array.isArray(alignment.collectionMemoryNames) && alignment.collectionMemoryNames.length > 0) {
         trimTags.push(`文件夹记忆:${alignment.collectionMemoryNames[0]}`);

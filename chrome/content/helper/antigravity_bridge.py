@@ -2175,6 +2175,326 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
         }
     finally:
         doc.close()
+
+
+def prepare_ai_first_pdf(payload: dict[str, Any]) -> dict[str, Any]:
+    """Pure mechanical PDF preparation for v3.0 AI-First Native Full-Page Translation.
+
+    ZERO Python semantic filtering of body vs caption vs header vs footer vs figure text vs backmatter!
+    Only performs 3 mechanical I/O tasks:
+      1. Render crisp per-page WebP images for multimodal AI to read directly (Word-style translation).
+      2. Record pure geometric page layout (1/2/3-column skeleton) + unfiltered raw text blocks for
+         POST-translation layout mapping and offline EN<->ZH selection alignment.
+      3. Crop high-resolution figure plates so they can be inserted above AI's translated captions.
+    """
+    pdf_path = payload.get("pdfPath")
+    cache_dir = payload.get("cacheDir")
+    extract_figures = bool(payload.get("extractFigures", True))
+    figure_dpi = int(payload.get("figureDpi", 150))
+    page_render_dpi = int(payload.get("pageRenderDpi", 128))
+    max_pages = int(payload.get("maxPages", 60))
+
+    if not pdf_path or not Path(pdf_path).is_file():
+        return {"ok": False, "error": f"PDF file not found: {pdf_path}"}
+
+    if importlib.util.find_spec("pymupdf") is None and importlib.util.find_spec("fitz") is None:
+        return {"ok": False, "error": "PyMuPDF (pymupdf) is required for AI-First full-page rendering."}
+
+    try:
+        import pymupdf as fitz  # type: ignore
+    except ImportError:
+        import fitz  # type: ignore
+
+    doc = fitz.open(pdf_path)
+    try:
+        page_count = len(doc)
+        effective_pages = min(page_count, max(1, max_pages))
+
+        base_out = Path(cache_dir) if cache_dir else Path(tempfile.mkdtemp(prefix="ag_aifirst_"))
+        pages_dir = base_out / "pages"
+        pages_dir.mkdir(parents=True, exist_ok=True)
+        fig_dir = base_out / "figures"
+        if extract_figures:
+            fig_dir.mkdir(parents=True, exist_ok=True)
+
+        ext_img = ".webp" if importlib.util.find_spec("PIL") is not None else ".png"
+
+        page_images: list[dict[str, Any]] = []
+        page_layouts: list[dict[str, Any]] = []
+        raw_page_texts: dict[str, str] = {}
+        raw_page_blocks: dict[str, list[dict[str, Any]]] = {}
+        figures: list[dict[str, Any]] = []
+        seen_fig_labels: set[str] = set()
+
+        prev_page_graphics: list[Any] = []
+        prev_page_index = -1
+        prev_page_text_len = 0
+
+        for page_idx in range(effective_pages):
+            page = doc[page_idx]
+            page_num = page_idx + 1
+            pw = float(page.rect.width)
+            ph = float(page.rect.height)
+
+            # 1. Render crisp full-page image for multimodal AI native reading
+            pg_img_path = pages_dir / f"page_{page_num:02d}{ext_img}"
+            pg_dims = _crop_and_save_figure(
+                page,
+                page.rect,
+                pg_img_path,
+                dpi=page_render_dpi,
+                max_width=1280,
+                fitz_mod=fitz,
+            )
+            if pg_dims:
+                page_images.append(
+                    {
+                        "page": page_num,
+                        "path": str(pg_img_path),
+                        "width": pg_dims[0],
+                        "height": pg_dims[1],
+                    }
+                )
+
+            # 2. Extract UNFILTERED raw PyMuPDF text blocks + pure geometric layout skeleton
+            p_dict = page.get_text("dict")
+            p_blocks: list[dict[str, Any]] = []
+            f_sizes: list[float] = []
+            for b in p_dict.get("blocks", []):
+                if b.get("type") != 0:
+                    continue
+                l_texts: list[str] = []
+                m_font = 0.0
+                bold_flag = False
+                for line in b.get("lines", []):
+                    lt = "".join(sp.get("text", "") for sp in line.get("spans", [])).strip()
+                    if lt:
+                        l_texts.append(lt)
+                    for sp in line.get("spans", []):
+                        sz = float(sp.get("size", 0.0))
+                        if sz > 0:
+                            f_sizes.append(sz)
+                            if sz > m_font:
+                                m_font = sz
+                        if (int(sp.get("flags", 0)) & 16) or ("bold" in (sp.get("font", "") or "").lower()):
+                            bold_flag = True
+                cl = _normalize_text("\n".join(l_texts))
+                if not cl:
+                    continue
+                p_blocks.append({"bbox": tuple(b["bbox"]), "text": cl, "maxFont": m_font, "isBold": bold_flag})
+
+            prose_f_sizes = sorted(
+                pb["maxFont"] for pb in p_blocks if len(pb["text"]) >= 45 and pb["maxFont"] > 0
+            )
+            med_f = (
+                prose_f_sizes[len(prose_f_sizes) // 2]
+                if prose_f_sizes
+                else (sorted(f_sizes)[len(f_sizes) // 2] if f_sizes else 10.0)
+            )
+            ordered_blocks, lay_info = _sort_blocks_reading_order(p_blocks, pw, ph)
+            lay_info["page"] = page_num
+            lay_info["pageWidth"] = round(pw, 1)
+            lay_info["pageHeight"] = round(ph, 1)
+            lay_info["medianFont"] = round(med_f, 2)
+            page_layouts.append(lay_info)
+
+            raw_page_texts[str(page_num)] = "\n\n".join(b["text"] for b in p_blocks)
+            raw_page_blocks[str(page_num)] = [
+                {
+                    "text": b["text"],
+                    "column": b.get("column", "full"),
+                    "bandIndex": int(b.get("bandIndex", 0)),
+                    "y0": round(float(b["bbox"][1]), 1),
+                    "x0": round(float(b["bbox"][0]), 1),
+                }
+                for b in (ordered_blocks or p_blocks)
+                if len(b["text"]) >= 12
+            ]
+
+            # 3. Mechanical lossless high-resolution figure plate extraction (for post-translation insertion)
+            page_graphics = _collect_graphic_rects(page, fitz) if extract_figures else []
+            page_total_chars = sum(len(b["text"]) for b in ordered_blocks)
+            if extract_figures:
+                caption_entries: list[tuple[int, Any, str]] = []
+                caption_rects: list[Any] = []
+                for b_i, blk in enumerate(ordered_blocks):
+                    is_cap, f_lab = _is_figure_caption_block(blk["text"], blk["isBold"])
+                    if is_cap and f_lab:
+                        cr = fitz.Rect(blk["bbox"])
+                        caption_entries.append((b_i, cr, f_lab))
+                        caption_rects.append(cr)
+
+                graphics_by_cap_idx: dict[int, list[Any]] = {}
+                for g in page_graphics:
+                    best_cap_i = -1
+                    best_dist = 1e9
+                    for b_i, cr, _f_lab in caption_entries:
+                        v_overlap = min(g.y1, cr.y1) - max(g.y0, cr.y0)
+                        h_overlap = min(g.x1, cr.x1) - max(g.x0, cr.x0)
+                        if v_overlap >= 8.0:
+                            h_gap = max(0.0, max(g.x0 - cr.x1, cr.x0 - g.x1))
+                            dist = h_gap * 0.5
+                        elif g.y1 <= cr.y0 + 45.0:
+                            v_gap = max(0.0, cr.y0 - g.y1)
+                            h_pen = 0.0 if h_overlap > -25.0 else abs(h_overlap) * 0.8
+                            dist = v_gap + h_pen
+                        elif cr.y1 <= g.y0 + 45.0:
+                            v_gap = max(0.0, g.y0 - cr.y1)
+                            h_pen = 0.0 if h_overlap > -25.0 else abs(h_overlap) * 0.8
+                            dist = v_gap + h_pen + 45.0
+                        else:
+                            continue
+                        if dist < best_dist and dist <= 260.0:
+                            best_dist = dist
+                            best_cap_i = b_i
+                    if best_cap_i >= 0:
+                        graphics_by_cap_idx.setdefault(best_cap_i, []).append(g)
+
+                for b_i, cr, fig_label in caption_entries:
+                    norm_label = re.sub(r"\s+", " ", fig_label.lower()).replace("fig.", "figure")
+                    if norm_label in seen_fig_labels:
+                        continue
+                    seen_fig_labels.add(norm_label)
+                    blk = ordered_blocks[b_i]
+                    target_page = page
+                    target_page_num = page_num
+                    clip_rect = None
+                    whiteout_rects: list[Any] = []
+
+                    def _union_box(rects_list: list[Any]) -> Any:
+                        u = fitz.Rect(rects_list[0])
+                        for r in rects_list[1:]:
+                            u.include_rect(r)
+                        return u
+
+                    assigned_gs = graphics_by_cap_idx.get(b_i, [])
+                    if assigned_gs:
+                        clip_rect = _union_box(assigned_gs)
+                    elif (
+                        prev_page_graphics
+                        and prev_page_index == page_idx - 1
+                        and prev_page_text_len < 900
+                    ):
+                        target_page = doc[prev_page_index]
+                        target_page_num = prev_page_index + 1
+                        clip_rect = _union_box(prev_page_graphics)
+
+                    if clip_rect is not None:
+                        if target_page_num == page_num:
+                            clip_rect, whiteout_rects = _refine_figure_crop_and_masks(
+                                target_page,
+                                clip_rect,
+                                [tuple(cr)],
+                                fitz,
+                            )
+                        else:
+                            clip_rect = fitz.Rect(
+                                max(0.0, clip_rect.x0 - 8.0),
+                                max(0.0, clip_rect.y0 - 8.0),
+                                min(target_page.rect.width, clip_rect.x1 + 8.0),
+                                min(target_page.rect.height, clip_rect.y1 + 8.0),
+                            )
+
+                    if clip_rect is not None and clip_rect.width >= 60 and clip_rect.height >= 45:
+                        safe_fig = re.sub(r"[^A-Za-z0-9]+", "_", fig_label).strip("_")
+                        img_path = fig_dir / f"p{target_page_num}_{safe_fig}{ext_img}"
+                        dims = _crop_and_save_figure(
+                            target_page,
+                            clip_rect,
+                            img_path,
+                            dpi=figure_dpi,
+                            max_width=1400,
+                            fitz_mod=fitz,
+                            mask_rects=whiteout_rects,
+                        )
+                        if dims:
+                            is_extended = bool(
+                                re.search(r"(?:extended\s+data|supplementary|supplemental)", fig_label, re.I)
+                            )
+                            figures.append(
+                                {
+                                    "id": f"FIG_{len(figures) + 1:02d}",
+                                    "label": fig_label,
+                                    "isMainFigure": not is_extended,
+                                    "column": "full",
+                                    "bandIndex": 0,
+                                    "subBandIndex": 0,
+                                    "caption": blk["text"],
+                                    "page": target_page_num,
+                                    "captionPage": page_num,
+                                    "captionParagraphId": None,
+                                    "afterParagraphId": None,
+                                    "imagePath": str(img_path),
+                                    "width": dims[0],
+                                    "height": dims[1],
+                                }
+                            )
+
+            prev_page_graphics = page_graphics
+            prev_page_index = page_idx
+            prev_page_text_len = page_total_chars
+
+            if page_idx % 8 == 7:
+                gc.collect()
+
+        three_col_pages = sum(1 for pl in page_layouts if pl.get("columnCount", 1) == 3)
+        two_col_pages = sum(1 for pl in page_layouts if pl.get("columnCount", 1) == 2)
+        one_col_pages = sum(1 for pl in page_layouts if pl.get("columnCount", 1) == 1)
+
+        def _fmt_breakdown() -> str:
+            parts = []
+            if three_col_pages:
+                parts.append(f"三栏 {three_col_pages} 页")
+            if two_col_pages:
+                parts.append(f"双栏 {two_col_pages} 页")
+            if one_col_pages:
+                parts.append(f"单栏 {one_col_pages} 页")
+            return " / ".join(parts)
+
+        if three_col_pages > 0 and two_col_pages == 0 and one_col_pages == 0:
+            doc_layout_type = "three-column"
+            doc_layout_label = "三栏排版"
+        elif three_col_pages > 0 and three_col_pages >= two_col_pages and three_col_pages >= one_col_pages:
+            doc_layout_type = "three-column-mixed"
+            doc_layout_label = f"三栏为主混合排版（{_fmt_breakdown()}）"
+        elif two_col_pages == 0 and three_col_pages == 0:
+            doc_layout_type = "single-column"
+            doc_layout_label = "单栏排版"
+        elif one_col_pages == 0 and three_col_pages == 0:
+            doc_layout_type = "two-column"
+            doc_layout_label = "双栏排版"
+        elif two_col_pages >= one_col_pages and two_col_pages >= three_col_pages:
+            doc_layout_type = "two-column-mixed"
+            doc_layout_label = f"双栏为主混合排版（{_fmt_breakdown()}）"
+        else:
+            doc_layout_type = "single-column-mixed"
+            doc_layout_label = f"单栏为主混合排版（{_fmt_breakdown()}）"
+
+        layout_profile = {
+            "layoutType": doc_layout_type,
+            "layoutLabel": doc_layout_label,
+            "pageCount": page_count,
+            "threeColumnPages": three_col_pages,
+            "twoColumnPages": two_col_pages,
+            "singleColumnPages": one_col_pages,
+            "pageLayouts": page_layouts,
+        }
+
+        title = (doc.metadata or {}).get("title") or ""
+        return {
+            "ok": True,
+            "mode": "ai-first-pure-vision",
+            "title": title,
+            "pageCount": page_count,
+            "renderedPageCount": len(page_images),
+            "layoutProfile": layout_profile,
+            "pageImages": page_images,
+            "rawPageTexts": raw_page_texts,
+            "rawPageBlocks": raw_page_blocks,
+            "figures": figures,
+        }
+    finally:
+        doc.close()
         gc.collect()
 
 
@@ -2719,6 +3039,8 @@ def main() -> int:
             result = check_health(payload)
         elif action == "parse-pdf":
             result = parse_pdf(payload)
+        elif action == "prepare-ai-first-pdf":
+            result = prepare_ai_first_pdf(payload)
         elif action == "antigravity-models":
             result = discover_antigravity_models(payload)
         elif action == "antigravity-chat":

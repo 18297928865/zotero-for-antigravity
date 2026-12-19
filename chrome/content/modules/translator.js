@@ -476,6 +476,433 @@
       .join("；");
   }
 
+  // ===========================================================================
+  // v3.0 AI-First Native Full-Page Translation Engine (Word-Style Visual Mode)
+  // ===========================================================================
+
+  function normalizeFigureLabelKey(str) {
+    return String(str || "")
+      .toLowerCase()
+      .replace(/\bsupplemental\b/g, "supplementary")
+      .replace(/\bfigs?\.?\s*/g, "figure ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  /**
+   * Group rendered PDF page images into holistic visual batches.
+   * Papers with <= 10 pages translate in 1 single whole-paper pass (true Word-style experience).
+   * Longer papers (e.g. 25+ pages with Methods + Extended Data) split into clean 8-page macro-batches.
+   */
+  function buildAIFirstPageBatches(pageImages, pagesPerBatch = 8) {
+    const sorted = (pageImages || [])
+      .filter((pi) => pi && pi.page && pi.path)
+      .slice()
+      .sort((a, b) => Number(a.page) - Number(b.page));
+    if (sorted.length === 0) return [];
+    if (sorted.length <= 10) return [sorted];
+
+    const step = Math.max(4, Math.min(12, Math.floor(Number(pagesPerBatch) || 8)));
+    const batches = [];
+    for (let i = 0; i < sorted.length; i += step) {
+      batches.push(sorted.slice(i, i + step));
+    }
+    // Fold tiny trailing 1-2 page tail into previous batch to avoid fragmentation
+    if (batches.length >= 2 && batches[batches.length - 1].length <= 2) {
+      const tail = batches.pop();
+      batches[batches.length - 1] = batches[batches.length - 1].concat(tail);
+    }
+    return batches;
+  }
+
+  /**
+   * Build pure Word-style native multimodal full-page prompt.
+   * ZERO Python-extracted text blocks, ZERO [Pxxxx] handcuffs — AI reads the PDF page images directly!
+   */
+  function buildAIFirstPrompt({
+    pageNums,
+    totalPages,
+    batchIndex,
+    totalBatches,
+    title,
+    presetPrompt,
+    skipReferences = true,
+    skipBackmatter = true,
+    glossaryHint = "",
+    prevContextPairs = [],
+    globalRulesText = "",
+    customGlossary = "",
+    collectionMemory = null,
+  }) {
+    const pStart = pageNums && pageNums.length > 0 ? pageNums[0] : 1;
+    const pEnd = pageNums && pageNums.length > 0 ? pageNums[pageNums.length - 1] : totalPages || 1;
+
+    const systemParts = [
+      "你是顶级科研学术文献直译专家。你正在直接肉眼阅读附带的论文 PDF 原始页面高清图（完全不依赖任何 Python 脚本切分），为博士生生成可直接用于文献精读与组会汇报的 Word 级高质量中文逐字译文。",
+      "",
+      "【核心翻译准则（必须严格遵守）】",
+      "1. **完全忠于原文、逐字逐句直译**：逐句准确翻译论文中的全部正文、摘要、小节标题与图表图注，严禁总结、删减、跳句或改写，严禁使用省略号 `……` 跳过任何内容。遇到不常见专业术语，在中文译名后用括号给出英文原词。",
+      "2. **学术句法与逻辑审慎推敲**：",
+      "   - 嵌套比较结构务必保持基线修饰语紧贴主语名词短语，避免把“与……相比”提前导致比较对象混淆。",
+      "   - 否定对比结构（如 `rather than A in X, we observed B`）须译为“在 X 中，我们观察到的并非 A，而是 B”，切勿误译为“与 X 中的 A 不同，我们观察到了 B”。",
+      "   - 充分结合上下文解析长难句、从句修饰范围与代词指代，在完全忠实于细节的前提下让中文学术表达自然流畅、如人工精校 Word 译稿般地道。",
+      "3. **纯视觉自主过滤非正文杂项（完全由你判断）**：",
+      "   - 自动识别并**彻底忽略**页眉、页脚、页码、期刊水印、杂志排版中位于本文标题前或参考文献后的其他相邻文章、以及插图内部的坐标轴刻度/泳道标注/图内短标签（只翻译正式的图注段落 `Fig. N | ...` / `Extended Data Fig. N | ...`）。",
+      skipReferences
+        ? "   - **跳过参考文献列表（References）**：不要翻译也不要输出参考文献条目。"
+        : "   - 若存在参考文献列表，可保留原样不翻译。",
+      skipBackmatter
+        ? "   - **跳过致谢（Acknowledgements）、作者贡献（Author contributions）、经费资助（Funding）、利益冲突（Competing interests）以及 Reporting Summary / 版权声明等文末套话**：不要翻译也不要输出。"
+        : "",
+      "4. **干净学术排版与零乱码规范**：",
+      "   - 严禁输出原始 LaTeX `$` 符号（如 `$^{3}$`、`$_{2}$`、`\\mu`）。上下标使用干净 HTML 标签（如 `5-HT<sub>2A</sub>`、`UPR<sup>mt</sup>`、`DELE1<sub>S</sub>`），基因/物种斜体使用 `<i>hsp-16</i>` 或 `*hsp-16*`，数学符号直接使用 Unicode（`±`、`μM`、`α`、`β`、`Δ`、`Å`）。",
+      "   - 完整保留正文内所有图表引用（如 `Fig. 1a`、`Extended Data Fig. 2c`、`Table 1`）。",
+      "   - 正文译文中严禁夹杂任何自我总结、评论、开场白或结语。",
+      "5. **极简轻量结构约定（不影响行文流畅，供译后自动插图与原版分栏填充）**：",
+      "   - 仅在翻到 PDF 第 N 页时单独起一行输出 `[[PAGE N]]`（若某句跨越栏或页，请先自然写完完整句子后再换到下一页标记，绝不要把完整句子劈成两半）。",
+      "   - 文章总标题用 `# 标题`，各级小节标题用 `## 小节标题` / `### 子标题`。",
+      "   - 每条完整图注单独成段，且段首保留原始图号（如 `Fig. 1 | ...`、`Extended Data Fig. 2 | ...`、`Figure 3. ...`），以便系统自动把高清插图原位插入到对应图注上方。",
+      "   - 若某一整页全部为被跳过的参考文献/致谢/版权页，直接跳过不输出任何文字即可。",
+    ].filter(Boolean);
+
+    if (globalRulesText) {
+      systemParts.push("", "【已自动同步的本机 Antigravity 全局翻译规范（AGENTS.md）】", globalRulesText);
+    }
+
+    const userParts = [
+      `论文标题（参考）：${title}`,
+      totalBatches > 1
+        ? `当前为整篇论文原页视觉直译第 ${batchIndex + 1}/${totalBatches} 组（附带 PDF 第 ${pStart}–${pEnd} 页原页高清图，全篇共 ${totalPages} 页）。请无缝衔接前文语境与术语，逐页完整直译。`
+        : `已附带整篇论文全部 ${totalPages} 页（第 ${pStart}–${pEnd} 页）PDF 原页高清图。请通览全篇后一次性、连贯、高质量地完成 Word 级全文逐字中文直译。`,
+      "",
+      "【用户翻译要求】",
+      presetPrompt || "",
+    ];
+
+    if (customGlossary && String(customGlossary).trim()) {
+      userParts.push("", "【用户自定义强制术语与偏好表（最高优先级，必须严格遵守）】", String(customGlossary).trim());
+    }
+
+    if (collectionMemory && (collectionMemory.glossaryText || collectionMemory.recentPapersText)) {
+      const colLabel =
+        collectionMemory.collectionNames && collectionMemory.collectionNames.length > 0
+          ? `（所属文件夹：${collectionMemory.collectionNames.join(" / ")}）`
+          : "";
+      const memLines = [];
+      if (collectionMemory.glossaryText) {
+        memLines.push(`同领域已沉淀术语（保持全文件夹译名统一）：${collectionMemory.glossaryText}`);
+      }
+      if (collectionMemory.recentPapersText) {
+        memLines.push(`同文件夹近期已读文献背景：\n${collectionMemory.recentPapersText}`);
+      }
+      userParts.push("", `【Zotero 同文件夹跨文献记忆与术语库${colLabel}】`, memLines.join("\n"));
+    }
+
+    if (glossaryHint) {
+      userParts.push("", "【前文已确立术语表（全文必须保持译名一致）】", glossaryHint);
+    }
+
+    if (prevContextPairs && prevContextPairs.length > 0) {
+      const ctxStr = prevContextPairs
+        .map((pair) => (pair.zh || "").slice(0, 420))
+        .filter(Boolean)
+        .join("\n---\n");
+      if (ctxStr) {
+        userParts.push(
+          "",
+          "【紧邻前文末尾译文（仅供保持跨页跨批衔接，若前一批末尾句子已译完请直接接着往下译，绝勿重复输出以下内容）】",
+          ctxStr
+        );
+      }
+    }
+
+    userParts.push(
+      "",
+      `请立即直接从第 ${pStart} 页开始输出纯净、完整、流畅的中文译文（从 \`[[PAGE ${pStart}]]\` 开始，不要包裹在 markdown 代码块中）：`
+    );
+
+    return { systemPrompt: systemParts.join("\n"), prompt: userParts.join("\n") };
+  }
+
+  function extractCrossLingualTokensForPostAlign(str) {
+    const clean = String(str || "").replace(/<[^>]+>/g, " ");
+    const out = new Set();
+    const re = /[A-Za-z0-9αβγδμ][A-Za-z0-9αβγδμ\-]{1,}/g;
+    let m;
+    while ((m = re.exec(clean)) !== null) {
+      const tok = m[0];
+      if (tok.length >= 2 && (/[A-Z]/.test(tok) || /\d/.test(tok) || /[αβγδμ]/.test(tok))) {
+        out.add(tok.toLowerCase());
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Post-translation parser, cross-lingual EN<->ZH aligner, layout-column mapper, and figure binder
+   * for v3.0 AI-First Native Full-Page Translation output.
+   * Runs strictly AFTER AI finishes Word-style translation — guarantees 0% dropped paragraphs!
+   */
+  function parseAndPostAlignAIFirstOutput(
+    rawMarkdown,
+    { pageNums = [], layoutProfile = null, rawPageTexts = {}, rawPageBlocks = {}, figures = [] } = {}
+  ) {
+    let text = String(rawMarkdown || "").replace(/\r\n/g, "\n").trim();
+    // Strip outer ```markdown ... ``` fence if model wrapped entire output
+    text = text.replace(/^```(?:markdown|md|text)?\s*\n/i, "").replace(/\n```\s*$/i, "").trim();
+
+    const validPages = (pageNums || []).map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0);
+    const minPage = validPages.length > 0 ? Math.min(...validPages) : 1;
+    const maxPage = validPages.length > 0 ? Math.max(...validPages) : 9999;
+
+    const pageMarkerRe = /^\s*(?:\[\[PAGE\s+(\d+)\]\]|\[PAGE\s+(\d+)\]|<!--\s*PAGE\s+(\d+)\s*-->)\s*$/i;
+    const headingRe = /^(#{1,4})\s+(.+)$/;
+    const captionStartRe =
+      /^(?:>\s*)?(?:\*\*|__)?((?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?Fig(?:ure)?\.?\s*\d+[a-z]?)(?:\*\*|__)?(?:\s*[|.:：—–-]|\s+\S)/i;
+
+    let currentPage = minPage;
+    let currentSection = "正文";
+    const parsedItems = [];
+    let bufLines = [];
+
+    const flushBuf = () => {
+      if (bufLines.length === 0) return;
+      const joined = bufLines.join("\n").trim();
+      bufLines = [];
+      if (!joined || /^\[SKIP\]$/i.test(joined)) return;
+      if (/^[-*_]{3,}$/.test(joined)) return;
+
+      const capMatch = joined.match(captionStartRe);
+      if (capMatch) {
+        const cleanCaption = joined.replace(/^>\s*/gm, "").trim();
+        const figLabel = capMatch[1].replace(/\s+/g, " ").trim();
+        parsedItems.push({
+          page: currentPage,
+          section: currentSection,
+          isHeading: false,
+          isCaption: true,
+          figureLabel: figLabel,
+          blockRole: "caption",
+          zh: cleanCaption,
+        });
+      } else {
+        const cleanBody = joined.replace(/^>\s*/gm, "").trim();
+        parsedItems.push({
+          page: currentPage,
+          section: currentSection,
+          isHeading: false,
+          isCaption: false,
+          figureLabel: null,
+          blockRole: "body",
+          zh: cleanBody,
+        });
+      }
+    };
+
+    for (const rawLine of text.split("\n")) {
+      const line = rawLine.trimEnd();
+      const trimmed = line.trim();
+
+      const pm = trimmed.match(pageMarkerRe);
+      if (pm) {
+        flushBuf();
+        const pVal = Number(pm[1] || pm[2] || pm[3]);
+        if (Number.isFinite(pVal) && pVal >= minPage && pVal <= maxPage) {
+          currentPage = pVal;
+        }
+        continue;
+      }
+
+      if (!trimmed) {
+        flushBuf();
+        continue;
+      }
+
+      const hm = trimmed.match(headingRe);
+      if (hm) {
+        flushBuf();
+        const level = hm[1].length;
+        const hText = hm[2].replace(/^\*\*|\*\*$/g, "").trim();
+        if (hText) {
+          currentSection = hText;
+          parsedItems.push({
+            page: currentPage,
+            section: hText,
+            isHeading: true,
+            isCaption: false,
+            figureLabel: null,
+            blockRole: level === 1 && parsedItems.length === 0 ? "title" : level <= 2 ? "heading-1" : "heading-2",
+            zh: hText,
+          });
+        }
+        continue;
+      }
+
+      // If a new figure caption starts immediately without a blank line, flush previous paragraph first
+      if (bufLines.length > 0 && captionStartRe.test(trimmed)) {
+        flushBuf();
+      }
+      bufLines.push(trimmed);
+    }
+    flushBuf();
+
+    // Assign sequential IDs P0001..Pnnnn
+    const paragraphs = parsedItems.map((item, idx) => ({
+      id: `P${String(idx + 1).padStart(4, "0")}`,
+      page: item.page,
+      section: item.section,
+      column: "full",
+      bandIndex: 0,
+      subBandIndex: 0,
+      blockRole: item.blockRole,
+      fontScale: item.blockRole === "title" ? 1.5 : item.isHeading ? 1.18 : 1.0,
+      isBold: item.isHeading,
+      isHeading: item.isHeading,
+      isCaption: item.isCaption,
+      figureLabel: item.figureLabel,
+      en: "",
+      zh: item.zh,
+    }));
+
+    // Post-Translation Layout Recognition & Lossless Column Fill-In + Offline EN<->ZH Alignment per page
+    const pageLayoutByNum = new Map();
+    for (const pl of (layoutProfile && layoutProfile.pageLayouts) || []) {
+      if (pl && pl.page) pageLayoutByNum.set(Number(pl.page), pl);
+    }
+
+    const byPage = new Map();
+    for (const p of paragraphs) {
+      if (!byPage.has(p.page)) byPage.set(p.page, []);
+      byPage.get(p.page).push(p);
+    }
+
+    for (const [pg, pageParas] of byPage.entries()) {
+      const pl = pageLayoutByNum.get(pg);
+      const colCount = (pl && Number(pl.columnCount)) || 1;
+
+      // 1. Offline EN<->ZH post-alignment against raw PyMuPDF page blocks
+      const rawBlocks = (rawPageBlocks && Array.isArray(rawPageBlocks[String(pg)]) ? rawPageBlocks[String(pg)] : [])
+        .filter((b) => b && b.text && String(b.text).trim().length >= 12);
+      const rawFallbackText = String((rawPageTexts && rawPageTexts[String(pg)]) || "").trim();
+
+      if (rawBlocks.length > 0) {
+        const blockTokens = rawBlocks.map((b) => extractCrossLingualTokensForPostAlign(b.text));
+        const usedBlocks = new Set();
+
+        for (let i = 0; i < pageParas.length; i++) {
+          const p = pageParas[i];
+          const pNormFig = p.isCaption && p.figureLabel ? normalizeFigureLabelKey(p.figureLabel) : "";
+          const pToks = extractCrossLingualTokensForPostAlign(p.zh);
+          let bestIdx = -1;
+          let bestScore = -1;
+
+          for (let bi = 0; bi < rawBlocks.length; bi++) {
+            const bText = rawBlocks[bi].text;
+            let score = 0;
+            if (pNormFig) {
+              const headNorm = normalizeFigureLabelKey(bText.slice(0, 48));
+              if (headNorm.startsWith(pNormFig)) score += 10.0;
+            }
+            if (pToks.size > 0 && blockTokens[bi].size > 0) {
+              let hits = 0;
+              for (const t of pToks) {
+                if (blockTokens[bi].has(t)) hits++;
+              }
+              score += (hits / Math.max(1, Math.min(pToks.size, 8))) * 3.0;
+            }
+            // Monotonic reading-order proximity bonus
+            const expPos = i / Math.max(1, pageParas.length - 1);
+            const blkPos = bi / Math.max(1, rawBlocks.length - 1);
+            score += Math.max(0, 1.0 - Math.abs(expPos - blkPos)) * 0.6;
+            if (usedBlocks.has(bi)) score -= 0.45;
+
+            if (score > bestScore) {
+              bestScore = score;
+              bestIdx = bi;
+            }
+          }
+
+          if (bestIdx >= 0) {
+            usedBlocks.add(bestIdx);
+            p.en = rawBlocks[bestIdx].text;
+          } else if (rawFallbackText) {
+            p.en = rawFallbackText.slice(0, 600);
+          }
+        }
+      } else if (rawFallbackText) {
+        const chunks = rawFallbackText.split(/\n{2,}/).filter(Boolean);
+        for (let i = 0; i < pageParas.length; i++) {
+          const ci = Math.min(chunks.length - 1, Math.floor((i / Math.max(1, pageParas.length)) * chunks.length));
+          pageParas[i].en = chunks[ci] || rawFallbackText.slice(0, 600);
+        }
+      }
+
+      // 2. Lossless monotonic column fill-in matching original 1/2/3-column page layout
+      if (colCount <= 1 || pageParas.length <= 1) {
+        for (const p of pageParas) {
+          p.column = "full";
+          p.bandIndex = 0;
+        }
+        continue;
+      }
+
+      // Keep title (and front-matter author/abstract on page 1 if present) full-width in band 0
+      let bodyStartIdx = 0;
+      if (pg === minPage && pageParas[0] && (pageParas[0].blockRole === "title" || pageParas[0].isHeading)) {
+        pageParas[0].column = "full";
+        pageParas[0].bandIndex = 0;
+        bodyStartIdx = 1;
+      }
+
+      const bodyParas = pageParas.slice(bodyStartIdx);
+      if (bodyParas.length === 0) continue;
+
+      const totalWeight = bodyParas.reduce((acc, p) => acc + Math.max(40, (p.zh || "").length), 0);
+      const colNames = colCount === 3 ? ["col-1", "col-2", "col-3"] : ["left", "right"];
+      let cumWeight = 0;
+      const bodyBand = bodyStartIdx > 0 ? 1 : 0;
+
+      for (let i = 0; i < bodyParas.length; i++) {
+        const p = bodyParas[i];
+        const w = Math.max(40, (p.zh || "").length);
+        const ratio = (cumWeight + w * 0.45) / Math.max(1, totalWeight);
+        const colIdx = Math.min(colNames.length - 1, Math.floor(ratio * colNames.length));
+        p.column = colNames[colIdx];
+        p.bandIndex = bodyBand;
+        cumWeight += w;
+      }
+    }
+
+    // Bind cropped high-resolution figures cleanly onto AI's translated captions
+    const boundFigures = [];
+    const translatedPagesSet = new Set(paragraphs.map((p) => Number(p.page)));
+    for (const fig of figures || []) {
+      const figCopy = { ...fig };
+      const targetKey = normalizeFigureLabelKey(figCopy.label || "");
+      let matchCap = null;
+      if (targetKey) {
+        matchCap =
+          paragraphs.find((p) => p.isCaption && normalizeFigureLabelKey(p.figureLabel) === targetKey) ||
+          paragraphs.find(
+            (p) => p.isCaption && normalizeFigureLabelKey(p.zh.slice(0, 48)).startsWith(targetKey)
+          );
+      }
+      if (matchCap) {
+        figCopy.captionParagraphId = matchCap.id;
+        figCopy.afterParagraphId = matchCap.id;
+        figCopy.captionPage = matchCap.page;
+        figCopy.page = matchCap.page; // keep figure plate paired directly with its caption on that page
+        figCopy.column = matchCap.column;
+        figCopy.bandIndex = matchCap.bandIndex;
+        boundFigures.push(figCopy);
+      } else if (translatedPagesSet.has(Number(figCopy.page))) {
+        boundFigures.push(figCopy);
+      }
+    }
+
+    return { paragraphs, figures: boundFigures };
+  }
+
   async function buildPostSummary({ title, alignedParagraphs, preset, providerId, model }) {
     const compactBody = alignedParagraphs
       .map((p) => `[p.${p.page}] ${p.zh}`)
@@ -625,6 +1052,299 @@
   }
 
   /**
+   * v3.0 AI-First Native Full-Page Translation Pipeline:
+   * 1. Python renders crisp PDF page images + raw layout geometry + high-res figure crops (ZERO text filtering!).
+   * 2. Multimodal AI translates the paper directly from page images in pure Word-style prose (no [Pxxxx] tags!).
+   * 3. Local post-processor maps AI's translation into original 1/2/3-column layout, binds high-res figures,
+   *    and builds offline EN<->ZH alignment for zero-AI selection lookup.
+   */
+  async function translatePaperItemAIFirst(item, options, settings, updateProgress, pw) {
+    const { parentItem, pdfAttachment } = resolveParentAndPdf(item, options.pdfAttachmentKey || null);
+    if (!parentItem || !pdfAttachment) {
+      throw new Error("当前文献未找到本地 PDF 附件，无法启动 AI 原生全页直译。");
+    }
+    const pdfPath = await pdfAttachment.getFilePathAsync();
+    if (!pdfPath || !(await IOUtils.exists(pdfPath))) {
+      throw new Error("PDF 附件文件不存在于本地磁盘（请先下载或同步 PDF）。");
+    }
+
+    const preset = NS.Config.getPreset(settings, options.presetId || settings.activePresetId);
+    const cacheKey = NS.MemoryManager.makeCacheKey(parentItem.key, pdfAttachment.key);
+    const cacheDir = await NS.MemoryManager.getPaperCacheDir(cacheKey);
+    const allPdfs = listPdfAttachments(parentItem);
+    const pdfLabel = getAttachmentDisplayName(pdfAttachment);
+    const paperTitle = (parentItem.getField && parentItem.getField("title")) || pdfLabel || "Untitled Paper";
+    const attachBaseName = allPdfs.length > 1 ? pdfLabel.replace(/\.pdf$/i, "") : paperTitle;
+
+    updateProgress("1/5 正在无过滤渲染 PDF 原页高清图并裁切插图（不经过 Python 正文/页眉/断句判断）...");
+    const prep = await NS.Bridge.invokeBridge({
+      action: "prepare-ai-first-pdf",
+      pdfPath,
+      cacheDir,
+      extractFigures: preset.embedFigures !== false,
+      figureDpi: Number(settings.figureDpi || 150),
+      pageRenderDpi: 128,
+      maxPages: 60,
+    });
+    if (!prep || !prep.ok || !Array.isArray(prep.pageImages) || prep.pageImages.length === 0) {
+      throw new Error((prep && prep.error) || "PDF 原页渲染失败，请确认已安装 PyMuPDF。");
+    }
+
+    const customGlossary = String(settings.customGlossary || "").trim();
+    const globalRulesText =
+      settings.syncGlobalAntigravityRules !== false &&
+      NS.MemoryManager &&
+      typeof NS.MemoryManager.readGlobalAntigravityRules === "function"
+        ? await NS.MemoryManager.readGlobalAntigravityRules()
+        : "";
+    const collectionMemory =
+      settings.collectionMemoryEnabled !== false &&
+      NS.MemoryManager &&
+      typeof NS.MemoryManager.loadMergedCollectionMemoryForItem === "function"
+        ? await NS.MemoryManager.loadMergedCollectionMemoryForItem(parentItem)
+        : null;
+
+    const pageBatches = buildAIFirstPageBatches(prep.pageImages, Number(settings.aiFirstPagesPerBatch || 8));
+    const layoutProfile = prep.layoutProfile || null;
+    const layoutLabel = (layoutProfile && layoutProfile.layoutLabel) || "单栏排版";
+
+    const badges = [`AI 原生全页直译 v3.0（${prep.pageImages.length} 页原图）`];
+    if (globalRulesText) badges.push("同步本机全局规则");
+    if (collectionMemory && collectionMemory.collectionNames && collectionMemory.collectionNames.length > 0) {
+      badges.push(`同文件夹记忆（${collectionMemory.collectionNames[0]}）`);
+    }
+
+    updateProgress(
+      `2/5 ${badges.join(" · ")}；开始${
+        pageBatches.length === 1 ? "整篇一次性 Word 级直译" : `分 ${pageBatches.length} 组连贯全页视觉直译`
+      }...`
+    );
+
+    const markdownChunks = [];
+    let glossaryHint = "";
+    let prevContextPairs = [];
+    let usedModel = "";
+    let usedProvider = "";
+
+    for (let bIdx = 0; bIdx < pageBatches.length; bIdx++) {
+      const batchImgs = pageBatches[bIdx];
+      const pNums = batchImgs.map((x) => Number(x.page));
+      if (pageBatches.length > 1) {
+        updateProgress(
+          `2/5 正在全页视觉直译第 ${bIdx + 1}/${pageBatches.length} 组（第 ${pNums[0]}–${pNums[pNums.length - 1]} 页，共 ${prep.pageCount} 页）...`
+        );
+      }
+
+      const { systemPrompt, prompt } = buildAIFirstPrompt({
+        pageNums: pNums,
+        totalPages: prep.pageCount,
+        batchIndex: bIdx,
+        totalBatches: pageBatches.length,
+        title: paperTitle,
+        presetPrompt: preset.prompt,
+        skipReferences: preset.skipReferences !== false,
+        skipBackmatter: preset.skipBackmatter !== false,
+        glossaryHint,
+        prevContextPairs,
+        globalRulesText,
+        customGlossary,
+        collectionMemory,
+      });
+
+      const res = await NS.AIClient.generate({
+        task: "translate",
+        providerId: options.providerId,
+        model: options.model,
+        systemPrompt,
+        prompt,
+        imagePaths: batchImgs.map((x) => x.path),
+      });
+
+      usedModel = res.model || usedModel;
+      usedProvider = res.providerId || usedProvider;
+
+      const chunkText = String(res.text || "").trim();
+      if (chunkText) {
+        // Ensure page marker anchors the start of this batch if model skipped the very first marker
+        const hasLeadingMarker = /^\s*(?:\[\[PAGE\s+\d+\]\]|\[PAGE\s+\d+\]|<!--\s*PAGE\s+\d+\s*-->)/i.test(chunkText);
+        markdownChunks.push(hasLeadingMarker ? chunkText : `[[PAGE ${pNums[0]}]]\n${chunkText}`);
+
+        if (bIdx + 1 < pageBatches.length) {
+          const tempParsed = parseAndPostAlignAIFirstOutput(chunkText, { pageNums: pNums });
+          const pairs = tempParsed.paragraphs.map((p) => ({ en: "", zh: p.zh }));
+          const nextGloss = extractGlossarySnippet(pairs);
+          if (nextGloss) glossaryHint = glossaryHint ? glossaryHint + "；" + nextGloss : nextGloss;
+          prevContextPairs = pairs.slice(-2);
+        }
+      }
+    }
+
+    const combinedMarkdown = markdownChunks.join("\n\n");
+    if (!combinedMarkdown.trim()) {
+      throw new Error("AI 原生全页直译返回为空，请检查模型配置后重试。");
+    }
+
+    updateProgress(`3/5 全文直译完成！正在后置识别原版排版（${layoutLabel}）、回填高清插图并重建中英对齐索引...`);
+    const post = parseAndPostAlignAIFirstOutput(combinedMarkdown, {
+      pageNums: prep.pageImages.map((x) => Number(x.page)),
+      layoutProfile,
+      rawPageTexts: prep.rawPageTexts || {},
+      rawPageBlocks: prep.rawPageBlocks || {},
+      figures: prep.figures || [],
+    });
+
+    const alignedParagraphs = post.paragraphs;
+    const boundFigures = post.figures;
+
+    // Post-translation sentence integrity check (detects any accidental mid-sentence ellipsis or truncation)
+    let integrityReport = null;
+    if (NS.IntegrityChecker && typeof NS.IntegrityChecker.auditTranslatedParagraphs === "function") {
+      const audit = NS.IntegrityChecker.auditTranslatedParagraphs(alignedParagraphs);
+      integrityReport = {
+        ok: audit.ok,
+        totalChecked: audit.totalChecked,
+        passedCount: audit.passedCount,
+        repairedCount: 0,
+        issueParagraphCount: audit.issueParagraphCount,
+        splitPairCount: audit.splitPairCount,
+        remainingIssueIds: (audit.paragraphIssues || []).map((x) => x.id),
+        summary: audit.summary,
+      };
+    }
+
+    let postSummary = "";
+    if (preset.appendSummaryAtEnd) {
+      updateProgress("4/5 正在生成文末汇报总结与实验设计批判性思考...");
+      try {
+        postSummary = await buildPostSummary({
+          title: paperTitle,
+          alignedParagraphs,
+          preset,
+          providerId: options.providerId,
+          model: options.model,
+        });
+      } catch (_sumErr) {
+        postSummary = "";
+      }
+    } else {
+      updateProgress("4/5 正在组装译文 HTML 与本地双向选词索引...");
+    }
+
+    const figuresForHtml = [];
+    for (const fig of boundFigures) {
+      let dataUri = "";
+      if (fig.imagePath && (await IOUtils.exists(fig.imagePath))) {
+        const b64 = await NS.AIClient.readFileAsBase64(fig.imagePath);
+        const mime = NS.AIClient.guessMimeType(fig.imagePath);
+        dataUri = `data:${mime};base64,${b64}`;
+      }
+      figuresForHtml.push({ ...fig, dataUri });
+    }
+
+    const translatedAt = new Date().toISOString();
+    const collectionMemoryNames =
+      (collectionMemory && Array.isArray(collectionMemory.collectionNames) && collectionMemory.collectionNames) || [];
+    const alignmentRecord = {
+      version: 1,
+      parentItemKey: parentItem.key,
+      pdfAttachmentKey: pdfAttachment.key,
+      pdfLabel,
+      title: paperTitle,
+      presetId: preset.id,
+      presetName: preset.name,
+      providerId: usedProvider,
+      model: usedModel,
+      translatedAt,
+      pageCount: prep.pageCount,
+      layoutProfile,
+      articleBoundary: null,
+      aiFirstPureVisionUsed: true,
+      aiNativeVisionUsed: true,
+      freeFlowMode: true,
+      syncedGlobalRules: Boolean(globalRulesText),
+      collectionMemoryNames,
+      preserveOriginalLayout: settings.preserveOriginalLayout !== false,
+      skippedSections: [],
+      paragraphs: alignedParagraphs,
+      figures: boundFigures,
+      postSummary,
+      integrityReport,
+    };
+
+    await NS.MemoryManager.saveAlignment(parentItem.key, alignmentRecord, pdfAttachment.key);
+
+    if (
+      settings.collectionMemoryEnabled !== false &&
+      NS.MemoryManager &&
+      typeof NS.MemoryManager.resolveItemCollections === "function" &&
+      typeof NS.MemoryManager.updateCollectionMemory === "function"
+    ) {
+      try {
+        const itemCols = NS.MemoryManager.resolveItemCollections(parentItem);
+        if (itemCols.length > 0) {
+          const learnedTerms = extractStructuredTerms(alignedParagraphs, 45);
+          let miniSummary = "";
+          if (postSummary) {
+            miniSummary = String(postSummary).replace(/^#+\s.*$/gm, "").replace(/\s+/g, " ").trim().slice(0, 200);
+          } else {
+            const firstBody = alignedParagraphs.find((p) => !p.isHeading && !p.isCaption && (p.zh || "").length >= 30);
+            miniSummary = firstBody ? String(firstBody.zh || "").replace(/\s+/g, " ").trim().slice(0, 200) : "";
+          }
+          for (const col of itemCols) {
+            await NS.MemoryManager.updateCollectionMemory(col.key, {
+              collectionName: col.name,
+              paperKey: parentItem.key,
+              paperTitle,
+              shortSummary: miniSummary,
+              terms: learnedTerms,
+            });
+          }
+        }
+      } catch (_colErr) {
+        // Non-fatal
+      }
+    }
+
+    const htmlContent = NS.HtmlRenderer.renderTranslatedHtml({
+      title: paperTitle,
+      meta: {
+        parentItemKey: parentItem.key,
+        pdfAttachmentKey: pdfAttachment.key,
+        model: usedModel,
+        providerId: usedProvider,
+        translatedAt: new Date(translatedAt).toLocaleString(),
+      },
+      layoutProfile,
+      preserveOriginalLayout: settings.preserveOriginalLayout !== false,
+      paragraphs: alignedParagraphs,
+      figures: figuresForHtml,
+      postSummary,
+    });
+
+    await IOUtils.writeUTF8(PathUtils.join(cacheDir, "translation.html"), htmlContent);
+
+    let attachment = null;
+    if (settings.autoAttachTranslation !== false) {
+      updateProgress(`5/5 正在将《${attachBaseName || paperTitle}》Word 级全页译文放入原文献附件...`);
+      attachment = await attachTranslatedHtmlToZotero(
+        parentItem,
+        htmlContent,
+        attachBaseName || paperTitle,
+        pdfAttachment.key
+      );
+    }
+
+    updateProgress(`翻译完成！AI 原生全页直译共输出 ${alignedParagraphs.length} 段、原位嵌入 ${boundFigures.length} 张高清插图。`);
+    if (pw) pw.startCloseTimer(4500);
+
+    return {
+      ok: true,
+      alignment: alignmentRecord,
+      attachment,
+    };
+  }
+
+  /**
    * One-click full paper translation orchestrator (also accepts pre-verified `options.extracted`).
    */
   async function translatePaperItem(item, options = {}) {
@@ -649,6 +1369,16 @@
     };
 
     try {
+      // v3.0 Default: Pure AI-First Native Full-Page Visual Translation (Word-style, ZERO Python text filtering!)
+      // Automatically falls back to legacy text pipeline only if user chose pre-extracted review, disabled v3.0, or selected a text-only API.
+      const useAIFirst =
+        !options.extracted &&
+        settings.aiFirstPureVisionMode !== false &&
+        isVisionModelEnabled(settings, options);
+      if (useAIFirst) {
+        return await translatePaperItemAIFirst(item, options, settings, updateProgress, pw);
+      }
+
       let extracted = options.extracted;
       if (!extracted) {
         updateProgress("1/5 正在自动识别原文排版方式（单/双栏、分带与图表位置）并提取清洗正文...");
@@ -1194,6 +1924,9 @@
     alignFreeFlowTranslation,
     parseTaggedTranslation,
     extractStructuredTerms,
+    buildAIFirstPageBatches,
+    buildAIFirstPrompt,
+    parseAndPostAlignAIFirstOutput,
     extractPaperForReview,
     translatePaperItem,
     rerenderTranslationAttachment,

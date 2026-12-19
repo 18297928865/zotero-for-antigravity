@@ -370,3 +370,149 @@ test("buildOriginalLayoutBody NEVER drops paragraphs when col-1-2 and col-2-3 co
     assert.ok(articleBody.includes(`data-pid="${pid}"`), `${pid} must NEVER be silently dropped from rendered HTML!`);
   }
 });
+
+test("v3.0 buildAIFirstPageBatches keeps <=10 pages in 1 single pass and folds tiny trailing pages cleanly", () => {
+  const makeImgs = (n) => Array.from({ length: n }, (_, i) => ({ page: i + 1, path: `/tmp/p${i + 1}.webp` }));
+
+  const b6 = AG.Translator.buildAIFirstPageBatches(makeImgs(6), 8);
+  assert.equal(b6.length, 1);
+  assert.equal(b6[0].length, 6);
+
+  const b10 = AG.Translator.buildAIFirstPageBatches(makeImgs(10), 8);
+  assert.equal(b10.length, 1);
+  assert.equal(b10[0].length, 10);
+
+  const b24 = AG.Translator.buildAIFirstPageBatches(makeImgs(24), 8);
+  assert.equal(b24.length, 3);
+  assert.deepEqual(
+    Array.from(b24, (x) => x.length),
+    [8, 8, 8]
+  );
+
+  // 17 pages with batch size 8 -> folds 1-page tail into [8, 9]
+  const b17 = AG.Translator.buildAIFirstPageBatches(makeImgs(17), 8);
+  assert.equal(b17.length, 2);
+  assert.deepEqual(
+    Array.from(b17, (x) => x.length),
+    [8, 9]
+  );
+});
+
+test("v3.0 buildAIFirstPrompt uses pure Word-style visual instructions with zero [Pxxxx] tags", () => {
+  const req = AG.Translator.buildAIFirstPrompt({
+    pageNums: [1, 2, 3, 4, 5],
+    totalPages: 5,
+    batchIndex: 0,
+    totalBatches: 1,
+    title: "OMA1–DELE1–HRI pathway",
+    presetPrompt: "逐字翻译",
+    globalRulesText: "Rule 1: Strict syntactic fidelity.",
+    customGlossary: "DELE1 => DELE1",
+    collectionMemory: {
+      collectionNames: ["线粒体应激"],
+      glossaryText: "整合应激反应 (ISR)",
+      recentPapersText: "- 《ATFS-1》：导入效率调控",
+    },
+  });
+  assert.ok(!req.prompt.includes("[P0001"));
+  assert.ok(req.systemPrompt.includes("[[PAGE N]]"));
+  assert.ok(req.systemPrompt.includes("纯视觉自主过滤"));
+  assert.ok(req.systemPrompt.includes("Rule 1: Strict syntactic fidelity."));
+  assert.ok(req.prompt.includes("DELE1 => DELE1"));
+  assert.ok(req.prompt.includes("整合应激反应 (ISR)"));
+});
+
+test("v3.0 parseAndPostAlignAIFirstOutput maps Word-style Markdown to original 2-col layout, binds figures, and aligns EN<->ZH losslessly", () => {
+  const aiMarkdown = `
+[[PAGE 1]]
+# 线粒体应激通过 OMA1–DELE1–HRI 通路传递至胞质
+
+线粒体功能障碍激活综合应激反应（ISR），其中 HRI 激酶发挥核心作用。
+
+随后我们进行了全基因组 CRISPRi 筛选，鉴定出关键因子 DELE1。
+
+[[PAGE 2]]
+## OMA1 依赖性的 DELE1 剪切
+
+Fig. 1 | OMA1 在线粒体应激下剪切 DELE1 并激活 HRI。a，免疫印迹显示 DELE1<sub>S</sub> 在胞质中蓄积。
+
+通过免疫印迹对 DELE1-mClover 进行表征时，我们发现了长短两种形式 DELE1<sub>L</sub> 和 DELE1<sub>S</sub>。
+
+敲低线粒体蛋白酶 OMA1 阻断了 DELE1 剪切以及下游 ATF4 的诱导（Fig. 1）。
+`;
+
+  const layoutProfile = {
+    layoutType: "two-column",
+    layoutLabel: "双栏排版",
+    pageCount: 2,
+    twoColumnPages: 2,
+    singleColumnPages: 0,
+    threeColumnPages: 0,
+    pageLayouts: [
+      { page: 1, columnCount: 2, layoutMode: "two-column" },
+      { page: 2, columnCount: 2, layoutMode: "two-column" },
+    ],
+  };
+
+  const rawPageBlocks = {
+    "1": [
+      { text: "Mitochondrial stress is relayed to the cytosol by an OMA1–DELE1–HRI pathway" },
+      { text: "Mitochondrial dysfunction activates the integrated stress response (ISR) via the eIF2a kinase HRI." },
+      { text: "We conducted a genome-wide CRISPRi screen and identified DELE1 as an essential mediator." },
+    ],
+    "2": [
+      { text: "OMA1-dependent cleavage of DELE1" },
+      { text: "Fig. 1 | OMA1 cleaves DELE1 upon mitochondrial stress and activates HRI. a, Immunoblot of DELE1S." },
+      { text: "Characterization of DELE1-mClover by immunoblotting revealed DELE1L and DELE1S forms." },
+      { text: "Knockdown of the mitochondrial protease OMA1 blocked DELE1 cleavage and ATF4 induction (Fig. 1)." },
+    ],
+  };
+
+  const figures = [
+    {
+      id: "FIG_01",
+      label: "Fig. 1",
+      isMainFigure: true,
+      page: 2,
+      captionPage: 2,
+      dataUri: "data:image/png;base64,iVBORw0KGgo=",
+    },
+  ];
+
+  const post = AG.Translator.parseAndPostAlignAIFirstOutput(aiMarkdown, {
+    pageNums: [1, 2],
+    layoutProfile,
+    rawPageBlocks,
+    figures,
+  });
+
+  assert.equal(post.paragraphs.length, 7);
+  assert.equal(post.paragraphs[0].blockRole, "title");
+  assert.equal(post.paragraphs[0].column, "full");
+  assert.equal(post.paragraphs[3].isHeading, true);
+  assert.equal(post.paragraphs[3].page, 2);
+
+  const figCap = post.paragraphs.find((p) => p.isCaption);
+  assert.ok(figCap && figCap.figureLabel === "Fig. 1");
+  assert.ok(figCap.en.includes("OMA1 cleaves DELE1"), "Cross-lingual post-aligner must match Fig. 1 EN caption");
+  assert.equal(post.figures.length, 1);
+  assert.equal(post.figures[0].captionParagraphId, figCap.id);
+
+  // Verify 2-col distribution on page 2 has BOTH left and right paragraphs and 100% render in HTML
+  const p2Cols = new Set(post.paragraphs.filter((p) => p.page === 2).map((p) => p.column));
+  assert.ok(p2Cols.has("left") && p2Cols.has("right"));
+
+  const html = AG.HtmlRenderer.renderTranslatedHtml({
+    title: "OMA1–DELE1–HRI",
+    meta: { parentItemKey: "ITEM_V3", model: "gemini-4-neon-high" },
+    layoutProfile,
+    preserveOriginalLayout: true,
+    paragraphs: post.paragraphs,
+    figures: post.figures,
+  });
+  const articleBody = html.slice(html.indexOf('<article id="ag-body">'), html.indexOf("</article>"));
+  for (const p of post.paragraphs) {
+    assert.ok(articleBody.includes(`data-pid="${p.id}"`), `v3.0 rendered HTML must include ${p.id}`);
+  }
+  assert.ok(articleBody.includes('id="fig-fig_01"'));
+});

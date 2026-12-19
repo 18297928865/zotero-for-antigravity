@@ -115,6 +115,16 @@
     loadPresetEditor(s, presetSel.value);
 
     // 4. Academic rules sync, cross-paper memory & multi-turn Q&A
+    if ($("ag-ai-first-pure-vision")) {
+      $("ag-ai-first-pure-vision").checked = s.aiFirstPureVisionMode !== false;
+    }
+    if ($("ag-ai-first-pages-per-batch")) {
+      const ppb =
+        s.aiFirstPagesPerBatch !== undefined && Number.isFinite(Number(s.aiFirstPagesPerBatch))
+          ? Math.max(4, Math.min(12, Math.floor(Number(s.aiFirstPagesPerBatch))))
+          : 8;
+      $("ag-ai-first-pages-per-batch").value = String(ppb);
+    }
     if ($("ag-sync-global-rules")) {
       $("ag-sync-global-rules").checked = s.syncGlobalAntigravityRules !== false;
     }
@@ -385,6 +395,15 @@
     });
 
     function applyMemoryAndRulesToSettings(s) {
+      if ($("ag-ai-first-pure-vision")) {
+        s.aiFirstPureVisionMode = $("ag-ai-first-pure-vision").checked;
+      }
+      if ($("ag-ai-first-pages-per-batch")) {
+        const parsedPpb = Number($("ag-ai-first-pages-per-batch").value);
+        s.aiFirstPagesPerBatch = Number.isFinite(parsedPpb)
+          ? Math.max(4, Math.min(12, Math.floor(parsedPpb)))
+          : 8;
+      }
       if ($("ag-sync-global-rules")) {
         s.syncGlobalAntigravityRules = $("ag-sync-global-rules").checked;
       }

@@ -413,6 +413,13 @@ test("preferences.xhtml is a valid Zotero XUL fragment (no <?xml?> prolog) and P
   assert.ok(xhtml.includes('onload="Zotero.Antigravity.PrefsUI.init(window)"'));
   assert.ok(xhtml.includes('id="ag-qa-memory-turns"'));
   assert.ok(xhtml.includes('id="ag-free-flow-mode"'));
+  assert.ok(xhtml.includes('id="ag-ai-first-pure-vision"'));
+  assert.ok(xhtml.includes('id="ag-ai-first-pages-per-batch"'));
+
+  AG.Config.resetMemoryFallbackStore();
+  const s = AG.Config.loadSettings();
+  assert.equal(s.aiFirstPureVisionMode, true);
+  assert.equal(s.aiFirstPagesPerBatch, 8);
 
   const agPrefs = loadModules(["chrome/content/preferences.js"]);
   assert.equal(typeof agPrefs.PrefsUI.init, "function");

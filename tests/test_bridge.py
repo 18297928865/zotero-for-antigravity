@@ -701,6 +701,61 @@ class TestAntigravityBridge(unittest.TestCase):
             self.assertTrue(Path(res["pageImages"][0]["path"]).is_file())
             self.assertIn("1", res.get("rawPageTexts") or {})
 
+    def test_prepare_ai_first_pdf_renders_pages_raw_blocks_and_figures_without_filtering(self):
+        """Verify v3.0 prepare-ai-first-pdf renders crisp page WebPs, keeps unfiltered rawPageBlocks,
+        detects pure layout skeleton, and crops high-res figures with ZERO text filtering."""
+        import pymupdf as fitz
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_path = Path(tmpdir) / "ai_first_sample.pdf"
+            doc = fitz.open()
+            pg = doc.new_page(width=595, height=791)
+            rc_hdr = pg.insert_textbox(fitz.Rect(40, 18, 360, 50), "Nature | Vol 579 | 19 March 2020", fontsize=8)
+            self.assertGreaterEqual(rc_hdr, 0)
+            pg.draw_rect(fitz.Rect(40, 60, 550, 260), color=(0.1, 0.3, 0.7), fill=(0.9, 0.94, 1.0))
+            pg.draw_rect(fitz.Rect(80, 120, 140, 240), color=(0.1, 0.2, 0.6), fill=(0.3, 0.5, 0.9))
+            pg.draw_rect(fitz.Rect(180, 95, 240, 240), color=(0.7, 0.2, 0.2), fill=(0.9, 0.4, 0.4))
+            pg.draw_rect(fitz.Rect(280, 150, 340, 240), color=(0.1, 0.6, 0.3), fill=(0.3, 0.8, 0.5))
+            pg.draw_line(fitz.Point(60, 240), fitz.Point(520, 240), color=(0, 0, 0), width=1.5)
+            pg.insert_textbox(
+                fitz.Rect(40, 270, 550, 315),
+                "Fig. 1 | OMA1 cleaves DELE1 under mitochondrial stress.",
+                fontsize=8.5,
+            )
+            pg.insert_textbox(
+                fitz.Rect(40, 340, 285, 620),
+                "Mitochondrial stress activates OMA1 protease which cleaves DELE1 into a shorter cytosolic form that relays stress to HRI.",
+                fontsize=9,
+            )
+            pg.insert_textbox(
+                fitz.Rect(310, 340, 555, 620),
+                "Downstream phosphorylation of eIF2a triggers selective translation of ATF4 and induces the integrated stress response.",
+                fontsize=9,
+            )
+            doc.save(str(pdf_path))
+            doc.close()
+
+            res = run_bridge(
+                {
+                    "action": "prepare-ai-first-pdf",
+                    "pdfPath": str(pdf_path),
+                    "cacheDir": str(Path(tmpdir) / "cache_v3"),
+                    "extractFigures": True,
+                }
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res.get("mode"), "ai-first-pure-vision")
+            self.assertEqual(res.get("pageCount"), 1)
+            self.assertEqual(len(res.get("pageImages") or []), 1)
+            self.assertTrue(Path(res["pageImages"][0]["path"]).is_file())
+            self.assertIn("1", res.get("rawPageTexts") or {})
+            self.assertIn("1", res.get("rawPageBlocks") or {})
+            self.assertEqual(res["layoutProfile"]["pageLayouts"][0]["columnCount"], 2)
+            # Raw text is UNFILTERED (even running header stays in rawPageTexts; AI does the visual filtering!)
+            self.assertIn("Nature | Vol 579", res["rawPageTexts"]["1"])
+            self.assertEqual(len(res.get("figures") or []), 1)
+            self.assertTrue(Path(res["figures"][0]["imagePath"]).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -152,7 +152,9 @@
     maxCachedPapersInRam: 2,
     figureDpi: 150,
     maxChunkChars: 95000, // Whole paper in 1 single holistic pass for 99% of academic papers (zero fragmentation!)
-    aiNativeVisionMode: true, // Send rendered PDF page images alongside text so multimodal AI verifies every line directly against original pages!
+    aiFirstPureVisionMode: true, // v3.0 AI-First Native Full-Page Translation: send PDF page images directly for Word-style translation (NO Python body/caption/header filtering), then map layout & align post-translation!
+    aiFirstPagesPerBatch: 8, // Pages per visual batch for long papers (>10 pages); <=10 pages always translate in 1 single pass
+    aiNativeVisionMode: true, // Send rendered PDF page images alongside text in legacy mode so multimodal AI verifies every line directly against original pages!
     preserveOriginalLayout: true, // Automatically detect & mirror the original PDF's layout (single/two/three-column & exact figure placement)
     syncGlobalAntigravityRules: true, // Auto-sync local ~/.gemini/config/rules/AGENTS.md academic translation rules
     freeFlowTranslationMode: false, // Optional Word-like tagless free-flow translation with automatic post-alignment
