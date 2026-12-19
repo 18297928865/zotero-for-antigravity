@@ -21,6 +21,25 @@
 
   const REGISTERED_HANDLERS = [];
 
+  function appendSafeFormattedText(doc, container, rawText) {
+    const text = String(rawText || "");
+    const tagRe = /<(sup|sub|i|em|b|strong)>([\s\S]*?)<\/\1>/gi;
+    let lastIndex = 0;
+    let m;
+    while ((m = tagRe.exec(text)) !== null) {
+      if (m.index > lastIndex) {
+        container.appendChild(doc.createTextNode(text.slice(lastIndex, m.index).replace(/<[^>]+>/g, "")));
+      }
+      const el = doc.createElement(m[1].toLowerCase());
+      el.textContent = m[2].replace(/<[^>]+>/g, "");
+      container.appendChild(el);
+      lastIndex = tagRe.lastIndex;
+    }
+    if (lastIndex < text.length) {
+      container.appendChild(doc.createTextNode(text.slice(lastIndex).replace(/<[^>]+>/g, "")));
+    }
+  }
+
   function resolveParentFromReader(reader) {
     if (!reader || !reader.itemID) return { parentItem: null, attItem: null };
     const attItem = Zotero.Items.get(reader.itemID);
@@ -200,7 +219,7 @@
             head.style.cssText = "font-size:11px;font-weight:600;color:#047857;margin-bottom:4px;";
             head.textContent = `${label}${hit.page ? ` · p.${hit.page}` : ""}`;
             const body = doc.createElement("div");
-            body.textContent = textToShow;
+            appendSafeFormattedText(doc, body, textToShow);
             lookupBox.appendChild(head);
             lookupBox.appendChild(body);
 

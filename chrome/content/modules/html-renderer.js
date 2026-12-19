@@ -445,10 +445,30 @@
                 `<div class="ag-col-span23">${renderTwoTrackSubArea(right23, "col-2", "col-3", "col-2-3")}</div>` +
                 `</div>`
             );
+          } else if (has12 && has23) {
+            // Both col-1-2 and col-2-3 coexist in the same band (e.g., 2-column body below a 3-track figure):
+            // render losslessly as a 2-column band so ZERO paragraphs are ever dropped!
+            const leftTrack = band.threeItems
+              .filter((it) => it.col === "col-1" || it.col === "col-1-2")
+              .map((it) => it.html);
+            const rightTrack = band.threeItems
+              .filter((it) => it.col === "col-2" || it.col === "col-2-3" || it.col === "col-3")
+              .map((it) => it.html);
+            bandHtmlChunks.push(
+              `<div class="ag-band ag-band-2col" data-band="${bIdx}">` +
+                `<div class="ag-col ag-col-left">${leftTrack.join("\n")}</div>` +
+                `<div class="ag-col ag-col-right">${rightTrack.join("\n")}</div>` +
+                `</div>`
+            );
           } else {
-            const c1 = band.threeItems.filter((it) => it.col === "col-1").map((it) => it.html);
-            const c2 = band.threeItems.filter((it) => it.col === "col-2").map((it) => it.html);
-            const c3 = band.threeItems.filter((it) => it.col === "col-3").map((it) => it.html);
+            const c1 = [];
+            const c2 = [];
+            const c3 = [];
+            for (const it of band.threeItems) {
+              if (it.col === "col-2") c2.push(it.html);
+              else if (it.col === "col-3") c3.push(it.html);
+              else c1.push(it.html);
+            }
             bandHtmlChunks.push(
               `<div class="ag-band ag-band-3col" data-band="${bIdx}">` +
                 `<div class="ag-col ag-col-1">${c1.join("\n")}</div>` +

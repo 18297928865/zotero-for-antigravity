@@ -345,3 +345,28 @@ test("extractStructuredTerms extracts bilingual glossary terms while ignoring Fi
   assert.ok(terms.some((t) => t.zh === "导入效率" && t.en === "import efficiency"));
   assert.ok(!terms.some((t) => /^fig|table/i.test(t.en)));
 });
+
+test("buildOriginalLayoutBody NEVER drops paragraphs when col-1-2 and col-2-3 coexist in the same band", () => {
+  const html = AG.HtmlRenderer.renderTranslatedHtml({
+    title: "Guo 2020 Regression Test",
+    meta: { parentItemKey: "ITEM05", model: "gemini-4-neon-high" },
+    layoutProfile: {
+      layoutType: "two-column-mixed",
+      layoutLabel: "双栏为主混合排版",
+      pageCount: 1,
+      pageLayouts: [{ page: 2, columnCount: 3, layoutType: "three-column-mixed" }],
+    },
+    paragraphs: [
+      { id: "P0011", page: 2, column: "col-1-2", bandIndex: 0, en: "Left-span para 11", zh: "左跨栏第11段译文。" },
+      { id: "P0012", page: 2, column: "col-2-3", bandIndex: 0, en: "Right-span para 12", zh: "右跨栏第12段译文。" },
+      { id: "P0013", page: 2, column: "col-1-2", bandIndex: 0, en: "Left-span para 13", zh: "左跨栏第13段译文。" },
+      { id: "P0014", page: 2, column: "col-2-3", bandIndex: 0, en: "Right-span para 14", zh: "右跨栏第14段译文。" },
+    ],
+    figures: [],
+  });
+
+  const articleBody = html.slice(html.indexOf('<article id="ag-body">'), html.indexOf("</article>"));
+  for (const pid of ["P0011", "P0012", "P0013", "P0014"]) {
+    assert.ok(articleBody.includes(`data-pid="${pid}"`), `${pid} must NEVER be silently dropped from rendered HTML!`);
+  }
+});

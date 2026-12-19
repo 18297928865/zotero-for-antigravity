@@ -733,6 +733,16 @@ def _find_three_column_gutters(
     if not blocks or page_width <= 0:
         return (False, (page_width / 3.0, page_width * 2.0 / 3.0))
 
+    # Estimate body prose font size from substantial text blocks (>=60 chars) so tiny figure labels
+    # on figure-heavy 2-column Nature pages cannot falsely trigger 3-column detection.
+    prose_fonts = sorted(
+        b.get("maxFont", 0.0)
+        for b in blocks
+        if len(b["text"]) >= 60 and b.get("maxFont", 0.0) > 0
+    )
+    body_font_ref = prose_fonts[len(prose_fonts) // 2] if prose_fonts else 0.0
+    min_3col_font = body_font_ref * 0.78 if body_font_ref >= 7.0 else 0.0
+
     narrow3 = [
         b
         for b in blocks
@@ -740,8 +750,30 @@ def _find_three_column_gutters(
         and b["bbox"][3] > page_height * 0.06
         and b["bbox"][1] < page_height * 0.94
         and len(b["text"]) >= 12
+        and (min_3col_font <= 0.0 or b.get("maxFont", body_font_ref) >= min_3col_font)
     ]
     if len(narrow3) < 3:
+        return (False, (page_width / 3.0, page_width * 2.0 / 3.0))
+
+    # Guard against 2-column pages (e.g., Nature) whose bottom body prose sits cleanly in 2 wide
+    # columns (~40%-52% width) while top figure panels contain scattered narrow labels.
+    mid_x = page_width * 0.5
+    two_col_tol = page_width * 0.03
+    two_col_left = [
+        b for b in blocks
+        if 0.37 * page_width <= (b["bbox"][2] - b["bbox"][0]) <= 0.54 * page_width
+        and b["bbox"][2] <= mid_x + two_col_tol
+        and len(b["text"]) >= 60
+    ]
+    two_col_right = [
+        b for b in blocks
+        if 0.37 * page_width <= (b["bbox"][2] - b["bbox"][0]) <= 0.54 * page_width
+        and b["bbox"][0] >= mid_x - two_col_tol
+        and len(b["text"]) >= 60
+    ]
+    two_col_prose_chars = sum(len(b["text"]) for b in two_col_left + two_col_right)
+    narrow3_chars = sum(len(b["text"]) for b in narrow3)
+    if two_col_left and two_col_right and two_col_prose_chars > narrow3_chars:
         return (False, (page_width / 3.0, page_width * 2.0 / 3.0))
 
     tol = page_width * 0.02
@@ -1520,7 +1552,13 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                 if not cl:
                     continue
                 p_blocks.append({"bbox": tuple(b["bbox"]), "text": cl, "maxFont": m_font, "isBold": bold_flag})
-            med_f = sorted(f_sizes)[len(f_sizes) // 2] if f_sizes else 10.0
+            prose_f_sizes = sorted(
+                pb["maxFont"] for pb in p_blocks if len(pb["text"]) >= 45 and pb["maxFont"] > 0
+            )
+            if prose_f_sizes:
+                med_f = prose_f_sizes[len(prose_f_sizes) // 2]
+            else:
+                med_f = sorted(f_sizes)[len(f_sizes) // 2] if f_sizes else 10.0
             ord_b, lay_info = _sort_blocks_reading_order(p_blocks, pw_i, ph_i)
             return {
                 "pageIdx": p_idx,
@@ -1900,7 +1938,15 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                 if is_heading:
                     current_section = text
 
-                if _is_orphan_figure_label_noise(text, is_heading, is_caption):
+                if _is_orphan_figure_label_noise(text, is_heading, is_caption) or (
+                    not is_heading
+                    and not is_caption
+                    and median_font >= 7.0
+                    and blk["maxFont"] > 0
+                    and blk["maxFont"] <= median_font * 0.65
+                    and (blk["bbox"][2] - blk["bbox"][0]) < pw * 0.25
+                    and len(text) <= 45
+                ):
                     stats["removedNoiseFragments"] += 1
                     continue
 

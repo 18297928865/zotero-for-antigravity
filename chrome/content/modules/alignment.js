@@ -54,27 +54,127 @@
     return hits / querySet.size;
   }
 
+  function stripHtmlTags(str) {
+    return String(str || "").replace(/<[^>]+>/g, "");
+  }
+
+  const EN_ABBREV_RE =
+    /(?:^|[\s(])(?:Fig|Figs|Eq|Eqs|Tab|Tabs|Ref|Refs|al|e\.g|i\.e|vs|etc|Dr|Prof|Mr|Mrs|Ms|St|No|Vol|approx|ca|cf|resp|Suppl|Ext|[A-Z])\.$/i;
+
   function splitSentences(text, isZh) {
     if (!text) return [];
-    const re = isZh ? /(?<=[。！？；\n])/ : /(?<=[.!?;])\s+/;
-    return text
-      .split(re)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const raw = String(text);
+    const out = [];
+
+    if (isZh) {
+      // Split only on full sentence terminators (。！？) and newlines; do NOT split on ；
+      // because English semicolons are often translated as commas and vice versa.
+      const re = /[^。！？\n]+[。！？]?/g;
+      let m;
+      while ((m = re.exec(raw)) !== null) {
+        const piece = m[0].trim();
+        if (piece) out.push(piece);
+      }
+      return out;
+    }
+
+    // English: split on . ! ? followed by whitespace, skipping author initials ("Bret A. Unger")
+    // and common academic abbreviations ("Fig. 1", "et al.", "e.g.", "i.e.").
+    let start = 0;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (ch === "\n") {
+        const piece = raw.slice(start, i).trim();
+        if (piece) out.push(piece);
+        start = i + 1;
+        continue;
+      }
+      if ((ch === "." || ch === "!" || ch === "?") && i + 1 < raw.length && /\s/.test(raw[i + 1])) {
+        const candidate = raw.slice(start, i + 1);
+        if (ch === ".") {
+          // Skip abbreviations and single-letter initials (e.g. "Bret A.", "Fig.", "et al.")
+          if (EN_ABBREV_RE.test(candidate.trim())) continue;
+          // Skip decimal numbers or version numbers
+          if (i > 0 && /\d/.test(raw[i - 1]) && i + 2 < raw.length && /\d/.test(raw[i + 2])) continue;
+        }
+        const piece = candidate.trim();
+        if (piece) out.push(piece);
+        start = i + 1;
+      }
+    }
+    const tail = raw.slice(start).trim();
+    if (tail) out.push(tail);
+    return out;
+  }
+
+  /**
+   * Extract language-independent anchor tokens (gene/protein symbols, acronyms, numbers, figure refs)
+   * that appear verbatim in both English and Chinese scientific text.
+   */
+  function extractCrossLingualAnchors(str) {
+    const clean = stripHtmlTags(str);
+    const anchors = new Set();
+    // Acronyms / gene & protein identifiers (e.g. DELE1, OMA1, HRI, eIF2α, ATF4, CRISPR, HEK293T)
+    const tokenRe = /[A-Za-z0-9αβγδμ][A-Za-z0-9αβγδμ-]{1,}/g;
+    let m;
+    while ((m = tokenRe.exec(clean)) !== null) {
+      const tok = m[0];
+      const upperCount = (tok.match(/[A-Z]/g) || []).length;
+      const hasDigit = /\d/.test(tok);
+      const hasGreek = /[αβγδμ]/.test(tok);
+      if (upperCount >= 2 || (upperCount >= 1 && (hasDigit || hasGreek)) || (hasDigit && /[A-Za-z]/.test(tok))) {
+        anchors.add(tok.toLowerCase());
+      }
+    }
+    return anchors;
+  }
+
+  function buildSentenceSpans(sents) {
+    const spans = [];
+    let offset = 0;
+    for (const s of sents) {
+      const cleanLen = Math.max(1, stripHtmlTags(s).length);
+      spans.push({
+        text: s,
+        start: offset,
+        end: offset + cleanLen,
+        mid: offset + cleanLen * 0.5,
+      });
+      offset += cleanLen + 1;
+    }
+    return { spans, totalLen: Math.max(1, offset) };
+  }
+
+  function stripLeadingBylineIfShared(srcText, tgtText, queryRaw) {
+    const mailIdxSrc = srcText.indexOf("✉");
+    const mailIdxTgt = tgtText.indexOf("✉");
+    if (mailIdxSrc > 0 && mailIdxTgt > 0 && mailIdxSrc < srcText.length * 0.5 && mailIdxTgt < tgtText.length * 0.5) {
+      const normQ = normalizeEnglish(queryRaw);
+      const normByline = normalizeEnglish(srcText.slice(0, mailIdxSrc + 1));
+      if (!normQ || !normByline.includes(normQ)) {
+        return {
+          src: srcText.slice(mailIdxSrc + 1).trim(),
+          tgt: tgtText.slice(mailIdxTgt + 1).trim(),
+        };
+      }
+    }
+    return { src: srcText, tgt: tgtText };
   }
 
   /**
    * Estimate the best matching sentence subset inside a matched paragraph when user selects a short phrase.
+   * Combines character-offset alignment with cross-lingual scientific anchor matching (genes, proteins, acronyms).
    */
   function extractMatchedSentenceSlice(sourcePara, targetPara, queryRaw, isSourceZh) {
-    const srcSents = splitSentences(sourcePara, isSourceZh);
-    const tgtSents = splitSentences(targetPara, !isSourceZh);
+    const trimmed = stripLeadingBylineIfShared(sourcePara, targetPara, queryRaw);
+    const srcSents = splitSentences(trimmed.src, isSourceZh);
+    const tgtSents = splitSentences(trimmed.tgt, !isSourceZh);
     if (srcSents.length <= 1 || tgtSents.length <= 1) {
-      return { excerpt: targetPara, isPartial: false };
+      return { excerpt: trimmed.tgt, isPartial: false, displayFull: trimmed.tgt };
     }
 
     const normQ = isSourceZh ? normalizeChinese(queryRaw) : normalizeEnglish(queryRaw);
-    if (!normQ) return { excerpt: targetPara, isPartial: false };
+    if (!normQ) return { excerpt: trimmed.tgt, isPartial: false, displayFull: trimmed.tgt };
 
     let bestIdx = -1;
     let bestScore = 0;
@@ -97,15 +197,54 @@
     }
 
     if (bestIdx < 0 || bestScore < 0.35) {
-      return { excerpt: targetPara, isPartial: false };
+      return { excerpt: trimmed.tgt, isPartial: false, displayFull: trimmed.tgt };
     }
 
-    // Proportional mapping from source sentence index to target sentence index
-    const ratio = bestIdx / Math.max(1, srcSents.length - 1);
-    const mappedIdx = Math.min(tgtSents.length - 1, Math.round(ratio * (tgtSents.length - 1)));
+    const srcInfo = buildSentenceSpans(srcSents);
+    const tgtInfo = buildSentenceSpans(tgtSents);
+    const srcRatio = srcInfo.spans[bestIdx].mid / srcInfo.totalLen;
+    const srcAnchors = extractCrossLingualAnchors(srcSents[bestIdx]);
+    const queryAnchors = extractCrossLingualAnchors(queryRaw);
+
+    let mappedIdx = 0;
+    let bestMapScore = -1;
+
+    for (let j = 0; j < tgtInfo.spans.length; j++) {
+      const tgtRatio = tgtInfo.spans[j].mid / tgtInfo.totalLen;
+      const posScore = Math.max(0, 1 - Math.abs(tgtRatio - srcRatio) * 1.8);
+
+      let score = posScore;
+      if (srcAnchors.size > 0) {
+        const tgtAnchors = extractCrossLingualAnchors(tgtInfo.spans[j].text);
+        let overlap = 0;
+        for (const a of srcAnchors) {
+          if (tgtAnchors.has(a)) overlap++;
+        }
+        const unionSize = srcAnchors.size + tgtAnchors.size - overlap;
+        const sentAnchorScore = unionSize > 0 ? overlap / unionSize : 0;
+
+        if (queryAnchors.size > 0) {
+          let qHits = 0;
+          for (const a of queryAnchors) {
+            if (tgtAnchors.has(a)) qHits++;
+          }
+          const qAnchorScore = qHits / queryAnchors.size;
+          score = posScore * 0.45 + sentAnchorScore * 0.35 + qAnchorScore * 0.2;
+        } else {
+          score = posScore * 0.55 + sentAnchorScore * 0.45;
+        }
+      }
+
+      if (score > bestMapScore) {
+        bestMapScore = score;
+        mappedIdx = j;
+      }
+    }
+
     return {
-      excerpt: tgtSents[mappedIdx] || targetPara,
+      excerpt: tgtSents[mappedIdx] || trimmed.tgt,
       isPartial: tgtSents.length > 1,
+      displayFull: trimmed.tgt,
     };
   }
 
@@ -184,7 +323,7 @@
       section: best.section || "",
       matchedExcerpt: slice.excerpt,
       isPartial: slice.isPartial,
-      fullTranslation: fullZh,
+      fullTranslation: slice.displayFull || fullZh,
       fullOriginal: fullEn,
     };
   }
@@ -252,7 +391,7 @@
       section: best.section || "",
       matchedExcerpt: slice.excerpt,
       isPartial: slice.isPartial,
-      fullOriginal: fullEn,
+      fullOriginal: slice.displayFull || fullEn,
       fullTranslation: fullZh,
     };
   }
