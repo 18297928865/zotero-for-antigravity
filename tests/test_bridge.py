@@ -756,6 +756,23 @@ class TestAntigravityBridge(unittest.TestCase):
             self.assertEqual(len(res.get("figures") or []), 1)
             self.assertTrue(Path(res["figures"][0]["imagePath"]).is_file())
 
+    def test_auto_mode_never_masks_agy_error_with_unconfigured_sdk_key_error(self):
+        """When agy CLI is installed and fails transiently without GEMINI_API_KEY configured,
+        auto mode must surface agy CLI's real error instead of falling back to unconfigured SDK."""
+        from unittest import mock
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "chrome" / "content" / "helper"))
+        import antigravity_bridge as ab
+
+        with mock.patch.object(ab, "find_agy_binary", return_value="C:/mock/agy.exe"), mock.patch.object(
+            ab, "_run_agy_cli_chat", return_value={"ok": False, "error": "RATE_LIMIT_EXCEEDED"}
+        ), mock.patch.dict("os.environ", {"GEMINI_API_KEY": ""}, clear=False):
+            res = ab.run_antigravity_chat({"antigravityMode": "auto", "prompt": "hi"})
+            self.assertFalse(res["ok"])
+            self.assertIn("RATE_LIMIT_EXCEEDED", res["error"])
+            self.assertNotIn("A Gemini API key is required", res["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

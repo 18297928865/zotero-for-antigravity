@@ -23,6 +23,7 @@ import importlib.util
 import json
 import os
 import re
+import time
 import shutil
 import subprocess
 import sys
@@ -2787,70 +2788,83 @@ def _run_agy_cli_chat(payload: dict[str, Any], agy_path: str) -> dict[str, Any]:
         ensure_ascii=False,
     ) + "\n"
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=ndjson_input,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=int(payload.get("timeoutSec", 360)),
-        )
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": "本机 Antigravity CLI (agy) 响应超时。"}
-    except Exception as exc:
-        return {"ok": False, "error": f"启动本机 Antigravity CLI 失败：{exc}"}
-
-    stdout = (proc.stdout or "").strip()
-    stderr = (proc.stderr or "").strip()
-
-    # Parse NDJSON stream events to extract final result or streamed text deltas
-    final_response = ""
-    streamed_deltas: list[str] = []
-    stream_error = ""
-    actual_model = model or "agy-default"
-
-    for raw_line in stdout.splitlines():
-        line = raw_line.strip()
-        if not line.startswith("{"):
-            continue
+    max_attempts = 2
+    last_error = ""
+    for attempt in range(max_attempts):
         try:
-            evt = json.loads(line)
-        except Exception:
-            continue
-        etype = evt.get("event")
-        if etype == "init" and isinstance(evt.get("init"), dict):
-            actual_model = evt["init"].get("model") or actual_model
-        elif etype == "step_update" and isinstance(evt.get("step_update"), dict):
-            delta = evt["step_update"].get("text_delta")
-            if delta:
-                streamed_deltas.append(str(delta))
-        elif etype == "result" and isinstance(evt.get("result"), dict):
-            res_obj = evt["result"]
-            if res_obj.get("status") == "ERROR" or res_obj.get("error"):
-                stream_error = str(res_obj.get("error") or "Antigravity CLI returned ERROR status")
-            if res_obj.get("response"):
-                final_response = str(res_obj["response"]).strip()
+            proc = subprocess.run(
+                cmd,
+                input=ndjson_input,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=int(payload.get("timeoutSec", 360)),
+            )
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "本机 Antigravity CLI (agy) 响应超时。"}
+        except Exception as exc:
+            return {"ok": False, "error": f"启动本机 Antigravity CLI 失败：{exc}"}
 
-    if final_response:
-        return {
-            "ok": True,
-            "text": final_response,
-            "model": actual_model,
-            "backend": "agy-cli",
-        }
-    if streamed_deltas and not stream_error:
-        return {
-            "ok": True,
-            "text": "".join(streamed_deltas).strip(),
-            "model": actual_model,
-            "backend": "agy-cli",
-        }
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+
+        # Parse NDJSON stream events to extract final result or streamed text deltas
+        final_response = ""
+        streamed_deltas: list[str] = []
+        stream_error = ""
+        actual_model = model or "agy-default"
+
+        for raw_line in stdout.splitlines():
+            line = raw_line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                evt = json.loads(line)
+            except Exception:
+                continue
+            etype = evt.get("event")
+            if etype == "init" and isinstance(evt.get("init"), dict):
+                actual_model = evt["init"].get("model") or actual_model
+            elif etype == "step_update" and isinstance(evt.get("step_update"), dict):
+                delta = evt["step_update"].get("text_delta")
+                if delta:
+                    streamed_deltas.append(str(delta))
+            elif etype == "result" and isinstance(evt.get("result"), dict):
+                res_obj = evt["result"]
+                if res_obj.get("status") == "ERROR" or res_obj.get("error"):
+                    stream_error = str(res_obj.get("error") or "Antigravity CLI returned ERROR status")
+                if res_obj.get("response"):
+                    final_response = str(res_obj["response"]).strip()
+
+        if final_response:
+            return {
+                "ok": True,
+                "text": final_response,
+                "model": actual_model,
+                "backend": "agy-cli",
+            }
+        if streamed_deltas and not stream_error:
+            return {
+                "ok": True,
+                "text": "".join(streamed_deltas).strip(),
+                "model": actual_model,
+                "backend": "agy-cli",
+            }
+
+        last_error = stream_error or f"Antigravity CLI 退出码 {proc.returncode}：{stderr or stdout[:400]}"
+        # Automatically retry once on transient network/capacity/empty errors (never retry auth or invalid model errors)
+        is_non_retryable = bool(
+            re.search(r"(?:unauthenticated|not logged in|invalid model|unknown model|permission denied)", last_error, re.I)
+        )
+        if attempt + 1 < max_attempts and not is_non_retryable:
+            time.sleep(1.5)
+            continue
+        break
 
     return {
         "ok": False,
-        "error": stream_error or f"Antigravity CLI 退出码 {proc.returncode}：{stderr or stdout[:400]}",
+        "error": last_error or "Antigravity CLI 未返回有效内容",
     }
 
 
@@ -2948,22 +2962,34 @@ def run_antigravity_chat(payload: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             return {"ok": False, "error": f"Antigravity SDK 调用失败：{exc}"}
 
-    # Auto mode: prefer agy CLI (supports local OAuth without API key), then SDK
+    # Auto mode: prefer agy CLI (supports local OAuth without API key), only fall back to SDK if SDK is actually configured!
+    agy_error = ""
     if agy_path:
         res = _run_agy_cli_chat(payload, agy_path)
         if res.get("ok"):
             return res
-        if not has_sdk:
-            return res
+        agy_error = res.get("error") or "未知错误"
+        sdk_configured = bool(
+            (payload.get("apiKey") or "").strip()
+            or os.environ.get("GEMINI_API_KEY")
+            or (payload.get("localOpenaiUrl") or "").strip()
+            or payload.get("vertex")
+        )
+        if not has_sdk or not sdk_configured:
+            return {
+                "ok": False,
+                "error": f"本机 Antigravity CLI (agy) 调用失败：{agy_error}\n提示：若是偶发网络/限流波动请直接重试，或在设置中切换其他模型。",
+            }
 
     if has_sdk:
         try:
             return asyncio.run(_run_sdk_chat_async(payload))
         except Exception as exc:
+            prefix = f"本机 Antigravity CLI 失败（{agy_error}），且 " if agy_error else ""
             return {
                 "ok": False,
                 "error": (
-                    f"本机 Antigravity SDK 调用失败：{exc}\n"
+                    f"{prefix}本机 Antigravity SDK 调用失败：{exc}\n"
                     "提示：如果您想直接使用本机 Antigravity 登录态免 API Key 调用，请在 PowerShell 安装官方 CLI："
                     "`irm https://antigravity.google/cli/install.ps1 | iex` 并执行 `agy` 登录；"
                     "或者在设置中填写 GEMINI_API_KEY / 本地 OpenAI 地址 / 其他 AI API。"
