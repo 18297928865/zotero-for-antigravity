@@ -2755,9 +2755,19 @@ def _run_agy_cli_chat(payload: dict[str, Any], agy_path: str) -> dict[str, Any]:
     model = legacy_alias_map.get(raw_model, raw_model)
     image_paths: list[str] = [p for p in (payload.get("imagePaths") or []) if p and Path(p).is_file()]
 
-    parts: list[str] = []
+    headless_guard = (
+        "【无头纯图文直答模式（最高优先级）】当前运行在 Zotero 插件无头模式（headless），"
+        "严禁调用任何 MCP 工具（如 zotero_*、mcp_*、structural-biology_*）、终端/Shell 命令、网页搜索或子代理。"
+        "除了读取下方通过 `@` 路径附带的本地图片文件外，绝不要发起任何工具调用，请直接依据上下文与附带图像用中文作答。"
+        if image_paths
+        else "【无头纯文本直答模式（最高优先级）】当前运行在 Zotero 插件无头模式（headless），"
+        "严禁调用任何 MCP 工具（如 zotero_*、mcp_*、structural-biology_*）、终端/Shell 命令、文件读写工具、网页搜索或子代理。"
+        "请直接仅依据下方提供的论文上下文、历史对话与你的学术知识用中文作答，绝不要发起任何工具调用。"
+    )
+
+    parts: list[str] = [f"[System Instructions]\n{headless_guard}"]
     if system_prompt:
-        parts.append(f"[System Instructions]\n{system_prompt}\n")
+        parts.append(f"{system_prompt}\n")
     if image_paths:
         refs = "\n".join(f"@{p}" for p in image_paths)
         parts.append(f"[Attached Images - inspect these files directly]\n{refs}\n")
@@ -2853,12 +2863,23 @@ def _run_agy_cli_chat(payload: dict[str, Any], agy_path: str) -> dict[str, Any]:
             }
 
         last_error = stream_error or f"Antigravity CLI 退出码 {proc.returncode}：{stderr or stdout[:400]}"
-        # Automatically retry once on transient network/capacity/empty errors (never retry auth or invalid model errors)
+        # Automatically retry once on transient network/capacity/empty or headless-tool-denied errors
         is_non_retryable = bool(
-            re.search(r"(?:unauthenticated|not logged in|invalid model|unknown model|permission denied)", last_error, re.I)
+            re.search(r"(?:unauthenticated|not logged in|invalid model|unknown model)", last_error, re.I)
         )
         if attempt + 1 < max_attempts and not is_non_retryable:
-            time.sleep(1.5)
+            if re.search(r"(?:headless mode cannot prompt|required the .* permission|auto-denied)", last_error, re.I):
+                retry_prompt = (
+                    "【强制纠正：严禁调用任何外部工具/MCP】你上一次尝试调用工具已被无头环境拒绝。"
+                    "请不要调用任何工具，直接仅用纯文字基于上下文与自身知识回答下方问题：\n\n"
+                    + combined_prompt
+                )
+                ndjson_input = json.dumps(
+                    {"event": "user", "message": {"content": retry_prompt}},
+                    ensure_ascii=False,
+                ) + "\n"
+            else:
+                time.sleep(1.5)
             continue
         break
 

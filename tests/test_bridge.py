@@ -773,6 +773,37 @@ class TestAntigravityBridge(unittest.TestCase):
             self.assertIn("RATE_LIMIT_EXCEEDED", res["error"])
             self.assertNotIn("A Gemini API key is required", res["error"])
 
+    def test_agy_cli_chat_injects_headless_no_mcp_guard_and_retries_if_tool_denied(self):
+        """Verify _run_agy_cli_chat injects no-MCP guard and retries with stronger no-tool prompt if MCP permission denied."""
+        from unittest import mock
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "chrome" / "content" / "helper"))
+        import antigravity_bridge as ab
+
+        captured_inputs = []
+
+        def fake_run(cmd, input=None, **kwargs):
+            captured_inputs.append(input)
+            m = mock.MagicMock()
+            if len(captured_inputs) == 1:
+                m.returncode = 0
+                m.stdout = ""
+                m.stderr = 'jetski: no output produced — a tool required the "mcp" permission that headless mode cannot prompt for, so it was auto-denied.'
+            else:
+                m.returncode = 0
+                m.stdout = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "纯文本直接回答成功"}})
+                m.stderr = ""
+            return m
+
+        with mock.patch.object(ab.subprocess, "run", side_effect=fake_run):
+            res = ab._run_agy_cli_chat({"model": "gemini-4-neon-medium", "prompt": "解释这篇文章"}, "C:/mock/agy.exe")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["text"], "纯文本直接回答成功")
+            self.assertEqual(len(captured_inputs), 2)
+            self.assertIn("严禁调用任何 MCP 工具", captured_inputs[0])
+            self.assertIn("强制纠正：严禁调用任何外部工具/MCP", captured_inputs[1])
+
 
 if __name__ == "__main__":
     unittest.main()
