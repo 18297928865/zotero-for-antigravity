@@ -45,8 +45,81 @@ if hasattr(sys.stderr, "reconfigure"):
 # =============================================================================
 
 
+def _is_valid_google_signed_pe(file_path: Path) -> bool:
+    """Verify a staged agy update binary is a valid PE executable signed by Google LLC."""
+    try:
+        if not file_path.is_file() or file_path.stat().st_size < 10_000_000:
+            return False
+        with file_path.open("rb") as fh:
+            if fh.read(2) != b"MZ":
+                return False
+        if os.name != "nt":
+            return True
+        ps_cmd = (
+            f'$sig = Get-AuthenticodeSignature -LiteralPath "{str(file_path)}"; '
+            'if ($sig.Status -eq "Valid" -and $sig.SignerCertificate.Subject -match "Google LLC") { "OK" } else { "NO" }'
+        )
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return proc.returncode == 0 and proc.stdout.strip() == "OK"
+    except Exception:
+        return False
+
+
+def _try_recover_interrupted_agy_update(local_app_data: Path) -> str | None:
+    """Safely finish or roll back an interrupted Windows `agy.exe` self-update.
+
+    Only runs when `agy.exe` is missing in `<LOCALAPPDATA>\\agy\\bin` and verifies
+    PE header + valid Google LLC Authenticode signature before restoring.
+    """
+    agy_bin_dir = local_app_data / "agy" / "bin"
+    target = agy_bin_dir / "agy.exe"
+    if not agy_bin_dir.is_dir() or target.is_file():
+        return str(target) if target.is_file() else None
+
+    staged_new = agy_bin_dir / ".new"
+    # If .new was touched in the last 3 seconds, wait briefly in case the updater is still mid-rename
+    try:
+        if staged_new.is_file() and (time.time() - staged_new.stat().st_mtime) < 3.0:
+            time.sleep(2.0)
+            if target.is_file():
+                return str(target)
+    except Exception:
+        pass
+
+    # Candidate 1: newly downloaded `.new` binary (preferred)
+    if staged_new.is_file() and _is_valid_google_signed_pe(staged_new):
+        try:
+            os.replace(staged_new, target)
+            if target.is_file():
+                return str(target)
+        except Exception:
+            pass
+
+    # Candidate 2: newest verified `agy*.old` backup if `.new` was incomplete/corrupt
+    try:
+        old_backups = sorted(
+            agy_bin_dir.glob("agy*.old"),
+            key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
+            reverse=True,
+        )
+        for backup in old_backups:
+            if _is_valid_google_signed_pe(backup):
+                os.replace(backup, target)
+                if target.is_file():
+                    return str(target)
+    except Exception:
+        pass
+
+    return None
+
+
 def find_agy_binary(custom_path: str | None = None) -> str | None:
-    """Locate the official Antigravity CLI (`agy`) binary."""
+    """Locate the official Antigravity CLI (`agy`) binary (with safe auto-recovery if self-update interrupted)."""
     if custom_path and Path(custom_path).is_file():
         return str(Path(custom_path))
 
@@ -71,6 +144,11 @@ def find_agy_binary(custom_path: str | None = None) -> str | None:
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
+
+    # Safe automatic self-heal when Windows agy.exe self-update left `.new` or `agy*.old` behind
+    recovered = _try_recover_interrupted_agy_update(local_app_data)
+    if recovered:
+        return recovered
     return None
 
 

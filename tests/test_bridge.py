@@ -760,7 +760,9 @@ class TestAntigravityBridge(unittest.TestCase):
         """When agy CLI is installed and fails transiently without GEMINI_API_KEY configured,
         auto mode must surface agy CLI's real error instead of falling back to unconfigured SDK."""
         from unittest import mock
+        import os
         import sys
+        import time
 
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "chrome" / "content" / "helper"))
         import antigravity_bridge as ab
@@ -776,7 +778,9 @@ class TestAntigravityBridge(unittest.TestCase):
     def test_agy_cli_chat_injects_headless_no_mcp_guard_and_retries_if_tool_denied(self):
         """Verify _run_agy_cli_chat injects no-MCP guard and retries with stronger no-tool prompt if MCP permission denied."""
         from unittest import mock
+        import os
         import sys
+        import time
 
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "chrome" / "content" / "helper"))
         import antigravity_bridge as ab
@@ -808,7 +812,9 @@ class TestAntigravityBridge(unittest.TestCase):
         """When agy.exe is missing mid-self-update (.new left behind) and no API key is configured,
         auto mode should report the exact self-update interruption instead of SDK API key error."""
         from unittest import mock
+        import os
         import sys
+        import time
 
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "chrome" / "content" / "helper"))
         import antigravity_bridge as ab
@@ -824,6 +830,53 @@ class TestAntigravityBridge(unittest.TestCase):
                 self.assertFalse(res["ok"])
                 self.assertIn("自动更新中途中断", res["error"])
                 self.assertNotIn("A Gemini API key is required", res["error"])
+
+    def test_recover_interrupted_agy_update_restores_verified_new_and_rejects_unverified(self):
+        """Verify _try_recover_interrupted_agy_update automatically restores verified .new -> agy.exe,
+        refuses unverified files, and falls back to verified .old backup when .new is missing."""
+        from unittest import mock
+        import os
+        import sys
+        import time
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "chrome" / "content" / "helper"))
+        import antigravity_bridge as ab
+
+        # Case 1: verified .new is automatically restored to agy.exe
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bin_dir = Path(tmpdir) / "agy" / "bin"
+            bin_dir.mkdir(parents=True)
+            staged = bin_dir / ".new"
+            staged.write_bytes(b"MZ_VERIFIED_NEW")
+            os.utime(staged, (time.time() - 30, time.time() - 30))
+            with mock.patch.object(ab, "_is_valid_google_signed_pe", return_value=True):
+                recovered = ab._try_recover_interrupted_agy_update(Path(tmpdir))
+                self.assertEqual(Path(recovered), bin_dir / "agy.exe")
+                self.assertTrue((bin_dir / "agy.exe").is_file())
+                self.assertFalse(staged.exists())
+
+        # Case 2: unverified/unsigned .new is NEVER restored
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bin_dir = Path(tmpdir) / "agy" / "bin"
+            bin_dir.mkdir(parents=True)
+            staged = bin_dir / ".new"
+            staged.write_bytes(b"BAD")
+            os.utime(staged, (time.time() - 30, time.time() - 30))
+            with mock.patch.object(ab, "_is_valid_google_signed_pe", return_value=False):
+                recovered = ab._try_recover_interrupted_agy_update(Path(tmpdir))
+                self.assertIsNone(recovered)
+                self.assertFalse((bin_dir / "agy.exe").exists())
+
+        # Case 3: falls back to verified agy.EXE.*.old when .new is absent
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bin_dir = Path(tmpdir) / "agy" / "bin"
+            bin_dir.mkdir(parents=True)
+            old_bin = bin_dir / "agy.EXE.12345.old"
+            old_bin.write_bytes(b"MZ_OLD_BACKUP")
+            with mock.patch.object(ab, "_is_valid_google_signed_pe", return_value=True):
+                recovered = ab._try_recover_interrupted_agy_update(Path(tmpdir))
+                self.assertEqual(Path(recovered), bin_dir / "agy.exe")
+                self.assertTrue((bin_dir / "agy.exe").is_file())
 
 
 if __name__ == "__main__":
