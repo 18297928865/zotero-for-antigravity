@@ -364,12 +364,32 @@ def _is_edge_or_margin_block(bbox: tuple[float, float, float, float], pw: float,
     )
 
 
-def _is_vertical_margin_watermark(bbox: tuple[float, float, float, float], pw: float, ph: float) -> bool:
+MARGIN_WATERMARK_RE = re.compile(
+    r"(?:manuscript|downloaded|preprint|copyright|pmc|nih[-\s]?pa|author\s+manuscript|"
+    r"doi\.org|https?://|creative\s*commons|license|published\s+by|all\s+rights\s+reserved|"
+    r"springer|elsevier|wiley|nature\s+portfolio|cell\s+press|oxford\s+university)",
+    re.I,
+)
+
+
+def _is_vertical_margin_watermark(
+    bbox: tuple[float, float, float, float],
+    pw: float,
+    ph: float,
+    text: str = "",
+) -> bool:
     x0, y0, x1, y1 = bbox
     w = max(x1 - x0, 1.0)
     h = max(y1 - y0, 1.0)
-    in_side_margin = (x1 <= pw * 0.12) or (x0 >= pw * 0.88)
-    return in_side_margin and w < 52.0 and h > w * 2.2
+    if not (w < 46.0 and h > w * 2.4):
+        return False
+    # Never mistake short figure Y-axis titles (e.g. "Normalized frequency", "Input (%)") at x=35..55pt for watermarks.
+    # True vertical margin watermarks either sit at the extreme outer page edge AND span a large height,
+    # or explicitly contain publisher/manuscript/URL watermark keywords.
+    if text and MARGIN_WATERMARK_RE.search(text):
+        return (x1 <= pw * 0.11) or (x0 >= pw * 0.89)
+    extreme_edge = (x1 <= pw * 0.052) or (x0 >= pw * 0.948)
+    return extreme_edge and h >= ph * 0.18
 
 
 def _detect_repeated_running_chrome(doc: Any, fitz_mod: Any) -> tuple[set[str], set[str]]:
@@ -1348,6 +1368,22 @@ def _refine_figure_crop_and_masks(
     fig_label_rects: list[Any] = []
 
     raw_dict = page.get_text("dict", flags=fitz_mod.TEXT_DEHYPHENATE | fitz_mod.TEXT_PRESERVE_WHITESPACE)
+
+    # Estimate page body prose font size from substantial prose blocks so 5-6pt figure panel labels
+    # (e.g., "TASOR2 (7.3 kb)  CIT (2.4 kb)  RPRD2 (4.3 kb)") are NEVER misclassified as body prose or whited out!
+    prose_font_samples: list[float] = []
+    for blk in raw_dict.get("blocks", []):
+        if blk.get("type") != 0:
+            continue
+        lines = blk.get("lines", [])
+        bt = _normalize_text("\n".join("".join(s.get("text", "") for s in ln.get("spans", [])) for ln in lines))
+        if len(bt) >= 120:
+            sizes = [float(s.get("size", 0.0)) for ln in lines for s in ln.get("spans", []) if s.get("text", "").strip()]
+            if sizes:
+                sizes.sort()
+                prose_font_samples.append(sizes[len(sizes) // 2])
+    body_font_ref = sorted(prose_font_samples)[len(prose_font_samples) // 2] if prose_font_samples else 8.0
+
     for blk in raw_dict.get("blocks", []):
         if blk.get("type") != 0:
             continue
@@ -1358,6 +1394,9 @@ def _refine_figure_crop_and_masks(
         if not full_text:
             continue
 
+        span_sizes = [float(s.get("size", 0.0)) for ln in lines for s in ln.get("spans", []) if s.get("text", "").strip()]
+        blk_med_font = sorted(span_sizes)[len(span_sizes) // 2] if span_sizes else body_font_ref
+
         is_bold = any(int(s.get("flags", 0)) & 16 for ln in lines for s in ln.get("spans", []))
         is_cap, _ = _is_figure_caption_block(full_text, is_bold)
         is_cap_cont = any(
@@ -1367,11 +1406,12 @@ def _refine_figure_crop_and_masks(
         is_chrome = (
             bool(HEADER_FOOTER_LINE_RE.match(full_text))
             or bool(FOOTNOTE_AFFILIATION_RE.match(full_text))
-            or _is_vertical_margin_watermark(bbox, pw, ph)
-            or ((bbox[3] <= ph * 0.07 or bbox[1] >= ph * 0.93) and len(full_text) < 180)
+            or _is_vertical_margin_watermark(bbox, pw, ph, full_text)
+            or ((bbox[3] <= ph * 0.055 or bbox[1] >= ph * 0.945) and len(full_text) < 180)
         )
         words = full_text.split()
-        is_prose = (len(full_text) >= 65 and len(words) >= 10) or bool(SECTION_HEADING_RE.match(full_text))
+        has_body_font = blk_med_font >= body_font_ref * 0.86
+        is_prose = (has_body_font and len(full_text) >= 65 and len(words) >= 10) or bool(SECTION_HEADING_RE.match(full_text))
 
         if is_cap or is_cap_cont or is_chrome or is_prose:
             for ln in lines:
@@ -1381,17 +1421,17 @@ def _refine_figure_crop_and_masks(
         else:
             # Candidate figure annotation text (panel letters, axis titles, blot lane headers, legends)
             br = fitz_mod.Rect(bbox)
-            if br.width < pw * 0.65 and br.height < ph * 0.35:
+            if br.width < pw * 0.72 and br.height < ph * 0.38:
                 fig_label_rects.append(br)
 
     # Stage 1: Expand work_rect to absorb nearby outer figure labels (panel letters, axis labels, blot headers)
     for _pass in range(2):
         expanded_any = False
         probe = fitz_mod.Rect(
-            max(0.0, work_rect.x0 - 30.0),
-            max(0.0, work_rect.y0 - 24.0),
-            min(pw, work_rect.x1 + 30.0),
-            min(ph, work_rect.y1 + 24.0),
+            max(0.0, work_rect.x0 - 38.0),
+            max(0.0, work_rect.y0 - 28.0),
+            min(pw, work_rect.x1 + 38.0),
+            min(ph, work_rect.y1 + 28.0),
         )
         for lr in fig_label_rects:
             if work_rect.contains(lr) or not probe.intersects(lr):
@@ -2984,23 +3024,46 @@ def run_antigravity_chat(payload: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "error": f"Antigravity SDK 调用失败：{exc}"}
 
     # Auto mode: prefer agy CLI (supports local OAuth without API key), only fall back to SDK if SDK is actually configured!
+    sdk_configured = bool(
+        (payload.get("apiKey") or "").strip()
+        or os.environ.get("GEMINI_API_KEY")
+        or (payload.get("localOpenaiUrl") or "").strip()
+        or payload.get("vertex")
+    )
     agy_error = ""
     if agy_path:
         res = _run_agy_cli_chat(payload, agy_path)
         if res.get("ok"):
             return res
         agy_error = res.get("error") or "未知错误"
-        sdk_configured = bool(
-            (payload.get("apiKey") or "").strip()
-            or os.environ.get("GEMINI_API_KEY")
-            or (payload.get("localOpenaiUrl") or "").strip()
-            or payload.get("vertex")
-        )
         if not has_sdk or not sdk_configured:
             return {
                 "ok": False,
                 "error": f"本机 Antigravity CLI (agy) 调用失败：{agy_error}\n提示：若是偶发网络/限流波动请直接重试，或在设置中切换其他模型。",
             }
+    elif not sdk_configured:
+        # Detect Windows agy self-update interruption (e.g., .new / agy.EXE.*.old left without agy.exe)
+        agy_bin_dir = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "agy" / "bin"
+        has_staged_new = (agy_bin_dir / ".new").is_file()
+        has_old_backup = agy_bin_dir.is_dir() and any(agy_bin_dir.glob("agy*.old"))
+        if has_staged_new or has_old_backup:
+            return {
+                "ok": False,
+                "error": (
+                    f"检测到本机 Antigravity CLI (agy.exe) 自动更新中途中断（目录 {agy_bin_dir} 中残留 .new/.old 文件而缺少 agy.exe）。\n"
+                    "请在 PowerShell 执行以下命令修复（或重装）：\n"
+                    f'  Rename-Item "{agy_bin_dir / ".new"}" "agy.exe"\n'
+                    "或重新运行官方安装命令：`irm https://antigravity.google/cli/install.ps1 | iex`"
+                ),
+            }
+        return {
+            "ok": False,
+            "error": (
+                "未找到本机 Antigravity CLI (`agy.exe`)，且未配置 GEMINI_API_KEY / 本地 OpenAI 地址。\n"
+                "请在 PowerShell 安装官方 CLI：`irm https://antigravity.google/cli/install.ps1 | iex` 并执行 `agy` 登录；"
+                "或在插件设置中填写 GEMINI_API_KEY / 其他 AI API。"
+            ),
+        }
 
     if has_sdk:
         try:

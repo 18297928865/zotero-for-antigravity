@@ -804,6 +804,27 @@ class TestAntigravityBridge(unittest.TestCase):
             self.assertIn("严禁调用任何 MCP 工具", captured_inputs[0])
             self.assertIn("强制纠正：严禁调用任何外部工具/MCP", captured_inputs[1])
 
+    def test_auto_mode_reports_interrupted_agy_self_update_cleanly(self):
+        """When agy.exe is missing mid-self-update (.new left behind) and no API key is configured,
+        auto mode should report the exact self-update interruption instead of SDK API key error."""
+        from unittest import mock
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "chrome" / "content" / "helper"))
+        import antigravity_bridge as ab
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bin_dir = Path(tmpdir) / "agy" / "bin"
+            bin_dir.mkdir(parents=True)
+            (bin_dir / ".new").write_bytes(b"MZ")
+            with mock.patch.object(ab, "find_agy_binary", return_value=None), mock.patch.dict(
+                "os.environ", {"LOCALAPPDATA": tmpdir, "GEMINI_API_KEY": ""}, clear=False
+            ):
+                res = ab.run_antigravity_chat({"antigravityMode": "auto", "prompt": "hi"})
+                self.assertFalse(res["ok"])
+                self.assertIn("自动更新中途中断", res["error"])
+                self.assertNotIn("A Gemini API key is required", res["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
