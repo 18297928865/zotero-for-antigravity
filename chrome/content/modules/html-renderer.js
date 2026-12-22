@@ -94,30 +94,68 @@
   }
 
   function normalizeFigureKey(label) {
-    return String(label || "")
+    let s = String(label || "")
       .toLowerCase()
       .replace(/\s+/g, " ")
-      .replace(/\bfigs?\.\s*/g, "figure ")
-      .replace(/\bfig\s+/g, "figure ")
-      .replace(/supplemental/g, "supplementary")
+      .replace(/延伸数据图\s*/g, "extended data figure ")
+      .replace(/(?:补充图|附图)\s*/g, "supplementary figure ")
+      .replace(/图\s*/g, "figure ")
+      .replace(/\bext\.?\s*data\s+/g, "extended data ")
+      .replace(/\bsuppl(?:emental|ementary)?\.?\s+/g, "supplementary ")
+      .replace(/\b(?:figures?|figs?\.?)\s*/g, "figure ")
+      .replace(/\s+/g, " ")
       .trim();
+    const m = s.match(/^((?:extended data |supplementary )?figure)\s*(s?\d+)/i);
+    if (m) return `${m[1]} ${m[2]}`.toLowerCase();
+    return s;
+  }
+
+  function registerFigureAnchorAliases(figureAnchorMap, label, anchorId) {
+    const normKey = normalizeFigureKey(label);
+    if (!normKey || !anchorId) return;
+    figureAnchorMap.set(normKey, anchorId);
+    // Cross-register Supplementary Figure N <-> Supplementary Figure SN <-> Figure SN aliases
+    const suppNum = normKey.match(/^supplementary figure s?(\d+)$/);
+    if (suppNum) {
+      const n = suppNum[1];
+      if (!figureAnchorMap.has(`supplementary figure ${n}`)) figureAnchorMap.set(`supplementary figure ${n}`, anchorId);
+      if (!figureAnchorMap.has(`supplementary figure s${n}`)) figureAnchorMap.set(`supplementary figure s${n}`, anchorId);
+      if (!figureAnchorMap.has(`figure s${n}`)) figureAnchorMap.set(`figure s${n}`, anchorId);
+    }
+    const figS = normKey.match(/^figure s(\d+)$/);
+    if (figS) {
+      const n = figS[1];
+      if (!figureAnchorMap.has(`supplementary figure ${n}`)) figureAnchorMap.set(`supplementary figure ${n}`, anchorId);
+      if (!figureAnchorMap.has(`supplementary figure s${n}`)) figureAnchorMap.set(`supplementary figure s${n}`, anchorId);
+    }
   }
 
   /**
-   * Link Figure references (Figure N, Extended Data Fig. N, Supplementary Fig. N) to embedded figures.
-   * Explicitly does NOT touch Table references or split at "Fig.".
+   * Link Figure references (Figure N, Figures 3D–3F, Figs. 1a–c, Extended Data Figs. 1a–c,
+   * Supplementary Figures S1A–S1C, 图 3D–3F, etc.) to embedded figures.
+   * Explicitly does NOT touch Table references, existing HTML tags, or split at "Fig.".
    */
   function linkFigureReferences(html, figureAnchorMap) {
     if (!figureAnchorMap || figureAnchorMap.size === 0) return html;
+    // Group 1: English prefix+num (or Chinese prefix+num). Group 3 / Group 5: figure number for same-figure range backreference.
     const figRefRe =
-      /\b((?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?(?:Figure|Fig\.?)\s+[S]?\d+[A-Za-z]?)\b/gi;
-    return html.replace(figRefRe, (fullMatch) => {
-      // Strip trailing subpanel letter (e.g., "Figure 2a" -> "figure 2") for anchor lookup
-      const baseKey = normalizeFigureKey(fullMatch).replace(/([0-9])[a-z]$/i, "$1");
-      const anchor = figureAnchorMap.get(baseKey);
-      if (!anchor) return fullMatch;
-      return `<a class="ag-fig-ref" href="#${escapeHtml(anchor)}" title="跳转到 ${escapeHtml(fullMatch)}">${fullMatch}</a>`;
-    });
+      /(?:\b((?:Extended\s+Data|Ext\.?\s*Data|Supplementary|Supplemental|Suppl\.?)\s+)?(?:Figures?|Figs?\.?)\s*(S?\d+)([A-Za-z]?(?:(?:\s*[-–—,~]\s*|\s*,\s*(?:and|&)\s+|\s+(?:and|&|和|与)\s+)(?:\2[A-Za-z]|[A-Za-z]))*)\b)|((?:延伸数据图|补充图|附图|图)\s*(S?\d+)([A-Za-z]?(?:(?:\s*[-–—,~、]\s*|\s*(?:和|与)\s*)(?:\5[A-Za-z]|[A-Za-z]))*))/gi;
+
+    // Only replace inside text nodes (never inside HTML tags like <a ...> or <img title="...">)
+    return String(html || "")
+      .split(/(<[^>]+>)/g)
+      .map((part) => {
+        if (!part || part.startsWith("<")) return part;
+        return part.replace(figRefRe, (fullMatch) => {
+          const baseKey = normalizeFigureKey(fullMatch);
+          const anchor = figureAnchorMap.get(baseKey);
+          if (!anchor) {
+            return `<span class="ag-fig-ref ag-fig-ref-ext" title="附图引用（当前 PDF 未嵌入该图）">${fullMatch}</span>`;
+          }
+          return `<a class="ag-fig-ref" href="#${escapeHtml(anchor)}" title="跳转到 ${escapeHtml(fullMatch)}">${fullMatch}</a>`;
+        });
+      })
+      .join("");
   }
 
   /**
@@ -384,12 +422,15 @@
         }
       };
 
+      const NARROW_SINGLE_COLS = new Set(["left", "right", "col-1", "col-2", "col-3"]);
+
       for (const fig of pageStandaloneFigs) {
         const bIdx = Number.isFinite(Number(fig.bandIndex)) ? Number(fig.bandIndex) : 0;
         const band = ensureBand(bIdx);
         const col = fig.column || "full";
         const plateHtml = renderFigurePlate(fig, figureAnchorMap);
-        if (col === "full") band.fullTop.push(plateHtml);
+        // Promote narrow 1-column figures to full-width above the prose so multi-panel figures are large & legible
+        if (col === "full" || NARROW_SINGLE_COLS.has(col)) band.fullTop.push(plateHtml);
         else pushToBand(band, col, fig.subBandIndex || 0, plateHtml);
       }
 
@@ -401,20 +442,26 @@
         const band = ensureBand(bIdx);
         const col = THREE_COL_NAMES.has(p.column) || p.column === "left" || p.column === "right" ? p.column : "full";
 
-        // Place figures anchored to this paragraph right in their exact original column/band
+        // Place figures anchored to this paragraph; promote narrow 1-column figures + their caption to full-width
         const attachedFigs = figsBeforeCaptionPid.get(pid) || [];
+        let promotedToFullTop = false;
         for (const fig of attachedFigs) {
           const plateHtml = renderFigurePlate(fig, figureAnchorMap);
           const figCol = fig.column || col;
-          if (figCol === "full" && col !== "full") {
+          if (figCol === "full" || NARROW_SINGLE_COLS.has(figCol)) {
             band.fullTop.push(plateHtml);
+            promotedToFullTop = true;
           } else {
             pushToBand(band, THREE_COL_NAMES.has(figCol) ? figCol : col, subIdx, plateHtml);
           }
         }
 
         const paraHtml = renderParagraphNode(p, idx, figureAnchorMap, tocItems);
-        pushToBand(band, col, subIdx, paraHtml);
+        if (promotedToFullTop && (p.isCaption || resolveBlockRole(p) === "caption")) {
+          band.fullTop.push(paraHtml);
+        } else {
+          pushToBand(band, col, subIdx, paraHtml);
+        }
       }
 
       bandOrder.sort((a, b) => a - b);
@@ -620,8 +667,7 @@
     const figureAnchorMap = new Map();
     for (const fig of figures) {
       const anchorId = "fig-" + String(fig.id || "").toLowerCase();
-      const normKey = normalizeFigureKey(fig.label || "").replace(/([0-9])[a-z]$/i, "$1");
-      if (normKey) figureAnchorMap.set(normKey, anchorId);
+      registerFigureAnchorAliases(figureAnchorMap, fig.label || "", anchorId);
     }
 
     const tocItems = [];
@@ -945,20 +991,88 @@
     .ag-para:hover { background: var(--orig-bg); }
     .ag-caption { background: var(--orig-bg); border-left: 3px solid var(--accent); padding: 10px 14px; font-size: 13.5px; line-height: 1.65; }
     .ag-fig-ref { color: var(--accent); text-decoration: none; font-weight: 600; border-bottom: 1px dotted var(--accent); }
+    .ag-fig-ref-ext { border-bottom-style: dashed; opacity: 0.85; cursor: default; }
     .ag-figure-plate {
-      margin: 14px 0 10px;
+      margin: 14px 0 12px;
       text-align: center;
-      padding: 10px;
+      padding: 12px 14px;
       background: var(--orig-bg);
       border: 1px solid var(--border);
       border-radius: 10px;
     }
     .ag-figure-plate img {
+      width: 100%;
       max-width: 100%;
       height: auto;
       border-radius: 6px;
       display: block;
       margin: 0 auto;
+      cursor: zoom-in;
+    }
+    .ag-band-full .ag-figure-plate img {
+      width: min(100%, 920px);
+    }
+    /* Pure-CSS Zero-JS Click-to-Zoom Lightbox (works 100% inside Zotero's script-restricted HTML Snapshot Reader!) */
+    .ag-zoom-toggle {
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+      width: 0;
+      height: 0;
+      margin: 0;
+    }
+    .ag-zoom-wrap {
+      display: block;
+      position: relative;
+      cursor: zoom-in;
+      margin: 0;
+    }
+    .ag-zoom-hint {
+      position: absolute;
+      right: 8px;
+      bottom: 8px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      background: rgba(15, 23, 42, 0.72);
+      color: #ffffff;
+      opacity: 0;
+      transition: opacity 0.16s ease;
+      pointer-events: none;
+    }
+    .ag-zoom-wrap:hover .ag-zoom-hint { opacity: 1; }
+    .ag-zoom-toggle:checked + .ag-zoom-wrap {
+      position: fixed;
+      inset: 0;
+      z-index: 99999;
+      background: rgba(15, 23, 42, 0.88);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      cursor: zoom-out;
+      overflow: auto;
+    }
+    .ag-zoom-toggle:checked + .ag-zoom-wrap img {
+      width: auto !important;
+      max-width: 96vw !important;
+      max-height: 92vh !important;
+      height: auto !important;
+      object-fit: contain;
+      background: #ffffff;
+      border-radius: 8px;
+      box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
+      cursor: zoom-out;
+    }
+    .ag-zoom-toggle:checked + .ag-zoom-wrap .ag-zoom-hint {
+      position: static;
+      margin-top: 10px;
+      opacity: 0.92;
+      background: rgba(255, 255, 255, 0.16);
+    }
+    .ag-zoom-toggle:checked + .ag-zoom-wrap .ag-zoom-hint::after {
+      content: "（点击任意处或按 Esc 关闭）";
     }
     .ag-figure-label { font-size: 12px; color: var(--muted); margin-top: 8px; }
     details.ag-orig { margin-top: 5px; font-size: 13px; }
@@ -1069,6 +1183,14 @@
         });
       }
 
+      // Bonus Esc shortcut when opened in a script-enabled browser (pure-CSS checkbox zoom already works without JS!)
+      document.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape") {
+          var openToggles = document.querySelectorAll(".ag-zoom-toggle:checked");
+          for (var z = 0; z < openToggles.length; z++) openToggles[z].checked = false;
+        }
+      });
+
       var dataEl = document.getElementById("ag-align-data");
       if (!dataEl) return;
       var items = [];
@@ -1124,9 +1246,16 @@
         `</div>`;
     }
     if (!src && !capHtml) return "";
+    const zoomId = "ag-zoom-" + escapeHtml((fig.anchorId || fig.id || "fig").replace(/[^A-Za-z0-9_-]/g, "_"));
     return (
       `<figure class="ag-figure-plate" id="${escapeHtml(fig.anchorId || "")}">` +
-      (src ? `<img src="${escapeHtml(src)}" alt="${escapeHtml(fig.label || "Figure")}" loading="lazy" decoding="async" />` : "") +
+      (src
+        ? `<input type="checkbox" id="${zoomId}" class="ag-zoom-toggle" />` +
+          `<label for="${zoomId}" class="ag-zoom-wrap" title="点击放大 / 再次点击还原">` +
+          `<img src="${escapeHtml(src)}" alt="${escapeHtml(fig.label || "Figure")}" loading="lazy" decoding="async" />` +
+          `<span class="ag-zoom-hint">点击放大</span>` +
+          `</label>`
+        : "") +
       `<figcaption class="ag-figure-label">${escapeHtml(fig.label || "")}${fig.page ? `（原文第 ${fig.page} 页）` : ""}</figcaption>` +
       capHtml +
       `</figure>`

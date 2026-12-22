@@ -94,6 +94,36 @@ test("renderTranslatedHtml links Figure & Extended Data Fig. refs without linkin
   assert.ok(html.indexOf("</article>") < html.indexOf('id="ag-post-summary"'));
 });
 
+test("renderTranslatedHtml links plural Figures/Figs., subpanel ranges, S-aliases, and Chinese refs", () => {
+  const html = AG.HtmlRenderer.renderTranslatedHtml({
+    title: "Cell Paper Test",
+    meta: { parentItemKey: "ITEM02", model: "gemini-4-neon-medium" },
+    paragraphs: [
+      {
+        id: "P0001",
+        page: 1,
+        en: "See (Figures 3D–3F), (Figures 3D and 3F), (Figs. 1a–c), (Fig.1a, b), (Extended Data Figs. 2a–d), (Figure S1A–S1C), and Table 1.",
+        zh: "详见（Figures 3D–3F）、（Figures 3D and 3F）、（Figs. 1a–c）、（Fig.1a, b）、（Extended Data Figs. 2a–d）、（Figure S1A–S1C）、（图 3D–3F）以及 Table 1。",
+      },
+    ],
+    figures: [
+      { id: "FIG_01", label: "Figure 1", page: 1, dataUri: "data:image/png;base64,iVBORw0KGgo=" },
+      { id: "FIG_03", label: "Figure 3", page: 3, dataUri: "data:image/png;base64,iVBORw0KGgo=" },
+      { id: "FIG_ED2", label: "Extended Data Fig. 2", page: 8, dataUri: "data:image/png;base64,iVBORw0KGgo=" },
+      { id: "FIG_S1", label: "Supplementary Figure 1", page: 10, dataUri: "data:image/png;base64,iVBORw0KGgo=" },
+    ],
+  });
+
+  assert.ok(html.includes('href="#fig-fig_03" title="跳转到 Figures 3D–3F">Figures 3D–3F</a>'), "Figures 3D–3F must link cleanly");
+  assert.ok(html.includes('href="#fig-fig_03" title="跳转到 Figures 3D and 3F">Figures 3D and 3F</a>'));
+  assert.ok(html.includes('href="#fig-fig_01" title="跳转到 Figs. 1a–c">Figs. 1a–c</a>'));
+  assert.ok(html.includes('href="#fig-fig_01" title="跳转到 Fig.1a, b">Fig.1a, b</a>'));
+  assert.ok(html.includes('href="#fig-fig_ed2" title="跳转到 Extended Data Figs. 2a–d">Extended Data Figs. 2a–d</a>'));
+  assert.ok(html.includes('href="#fig-fig_s1" title="跳转到 Figure S1A–S1C">Figure S1A–S1C</a>'));
+  assert.ok(html.includes('href="#fig-fig_03" title="跳转到 图 3D–3F">图 3D–3F</a>'));
+  assert.ok(!html.includes('href="#fig-table'), "Table references must never be linked");
+});
+
 test("Holistic batching keeps normal paper in 1 single pass and parses [Pxxxx] tags accurately", () => {
   const paras = [
     { id: "P0001", page: 1, isHeading: true, text: "Introduction" },
@@ -515,4 +545,8 @@ Fig. 1 | OMA1 在线粒体应激下剪切 DELE1 并激活 HRI。a，免疫印迹
     assert.ok(articleBody.includes(`data-pid="${p.id}"`), `v3.0 rendered HTML must include ${p.id}`);
   }
   assert.ok(articleBody.includes('id="fig-fig_01"'));
+  // Verify pure-CSS zero-JS click-to-zoom lightbox (works inside Zotero's script-restricted HTML Snapshot Reader!)
+  assert.ok(html.includes('.ag-zoom-toggle:checked + .ag-zoom-wrap'), "Pure-CSS lightbox selector must exist");
+  assert.ok(articleBody.includes('class="ag-zoom-toggle"'), "Figure plate must include checkbox zoom toggle");
+  assert.ok(articleBody.includes('class="ag-zoom-wrap"'), "Figure plate must wrap img inside label for zero-JS click zoom");
 });

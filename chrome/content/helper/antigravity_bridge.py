@@ -1342,14 +1342,14 @@ def _collect_graphic_rects(page: Any, fitz_mod: Any) -> list[Any]:
     page_rect = page.rect
     min_dim = 32.0
 
-    # 1. Raster images
+    # 1. Raster images (include narrow Western blot / gel bands like 48x12pt while skipping tiny dots & page backgrounds)
     try:
         for img_info in page.get_image_info(xrefs=True):
             bbox = img_info.get("bbox")
             if not bbox:
                 continue
             r = fitz_mod.Rect(bbox) & page_rect
-            if r.width >= min_dim and r.height >= min_dim:
+            if (r.width >= min_dim and r.height >= 8.0) or (r.width >= 16.0 and r.height >= 16.0):
                 # Ignore full-page decorative backgrounds (>96% area)
                 if (r.width * r.height) < (page_rect.width * page_rect.height * 0.96):
                     rects.append(r)
@@ -1413,10 +1413,11 @@ def _collect_graphic_rects(page: Any, fitz_mod: Any) -> list[Any]:
     except Exception:
         pass
 
-    # Merge overlapping raster+vector boxes
+    # Merge overlapping raster+vector boxes using tight horizontal margin (6pt) so side-by-side column figures
+    # (e.g., Nature 2-col Fig. 1 & Fig. 2 separated by a 10-12pt gutter) NEVER fuse across columns!
     final_rects: list[Any] = []
     for r in rects:
-        exp = fitz_mod.Rect(r.x0 - 14, r.y0 - 14, r.x1 + 14, r.y1 + 14)
+        exp = fitz_mod.Rect(r.x0 - 6.0, r.y0 - 14.0, r.x1 + 6.0, r.y1 + 14.0)
         merged_flag = False
         for idx, f in enumerate(final_rects):
             if f.intersects(exp):
@@ -1428,11 +1429,124 @@ def _collect_graphic_rects(page: Any, fitz_mod: Any) -> list[Any]:
     return final_rects
 
 
+def _assign_graphics_to_captions(
+    page_graphics: list[Any],
+    caption_entries: list[tuple[int, Any, str]],
+    page_height: float,
+) -> dict[int, list[Any]]:
+    """Assign each graphic rect exclusively to its best-matching caption on the page.
+
+    Key guarantees:
+    1) A graphic sitting directly ABOVE a caption in the same horizontal span (v_gap <= 80pt) ALWAYS beats
+       a side-by-side caption in an adjacent column (fixes Nature p.2 Fig. 1 stealing Fig. 2's graphic!).
+    2) Vertically stacked figures (e.g., Science p.2 Fig. 1 top + Fig. 2 bottom) NEVER cross an intervening
+       caption to steal graphics from the upper figure.
+    3) Tall top-of-page figures (up to 85% of page height above caption, e.g., Nature p.4 Fig. 4) keep
+       their top panels instead of being chopped at 260pt.
+    """
+    graphics_by_cap_idx: dict[int, list[Any]] = {}
+    max_above_dist = max(320.0, page_height * 0.85)
+    for g in page_graphics:
+        # Check if any caption sits closely directly below g with real horizontal overlap
+        has_close_below_cap = any(
+            g.y1 <= cr2.y0 + 20.0
+            and (cr2.y0 - g.y1) <= 85.0
+            and (min(g.x1, cr2.x1) - max(g.x0, cr2.x0)) > 0.0
+            for _bi2, cr2, _lab2 in caption_entries
+        )
+
+        best_cap_i = -1
+        best_dist = 1e9
+        for b_i, cr, _f_lab in caption_entries:
+            v_overlap = min(g.y1, cr.y1) - max(g.y0, cr.y0)
+            h_overlap = min(g.x1, cr.x1) - max(g.x0, cr.x0)
+            min_w = max(1.0, min(g.width, cr.width))
+
+            # Vertical barrier: do not jump over another caption that lies strictly between g and cr
+            blocked_by_other_cap = False
+            if g.y1 <= cr.y0:
+                for other_bi, other_cr, _olab in caption_entries:
+                    if other_bi == b_i:
+                        continue
+                    other_h_ov = min(g.x1, other_cr.x1) - max(g.x0, other_cr.x0)
+                    if other_cr.y0 >= g.y0 - 10.0 and other_cr.y1 <= cr.y0 + 10.0 and (
+                        other_h_ov > 0.0 or (min(g.y1, other_cr.y1) - max(g.y0, other_cr.y0)) >= 8.0
+                    ):
+                        blocked_by_other_cap = True
+                        break
+            if blocked_by_other_cap:
+                continue
+
+            if g.y1 <= cr.y0 + 45.0 and h_overlap > 0.0:
+                v_gap = max(0.0, cr.y0 - g.y1)
+                if v_gap > max_above_dist:
+                    continue
+                overlap_bonus = min(1.0, h_overlap / min_w) * 15.0
+                dist = max(0.0, v_gap - overlap_bonus)
+            elif v_overlap >= 8.0 and h_overlap > 0.0:
+                # Cutout / overlapping caption directly inside graphic bbox (e.g., Science Fig. 3)
+                dist = 0.0
+            elif v_overlap >= 8.0:
+                # Side-by-side / L-wrapped caption (e.g., Science Fig. 1/2): strong unless a close below-caption exists
+                h_gap = max(0.0, max(g.x0 - cr.x1, cr.x0 - g.x1))
+                if h_gap > 180.0:
+                    continue
+                dist = (h_gap * 1.5 + 120.0) if has_close_below_cap else (h_gap * 0.6)
+            elif g.y1 <= cr.y0 + 45.0 and h_overlap > -25.0:
+                v_gap = max(0.0, cr.y0 - g.y1)
+                if v_gap > max_above_dist:
+                    continue
+                dist = v_gap + abs(min(0.0, h_overlap)) * 2.5 + 60.0
+            elif cr.y1 <= g.y0 + 45.0 and h_overlap > 0.0:
+                v_gap = max(0.0, g.y0 - cr.y1)
+                if v_gap > 260.0:
+                    continue
+                dist = v_gap + 90.0
+            else:
+                continue
+
+            if dist < best_dist:
+                best_dist = dist
+                best_cap_i = b_i
+
+        if best_cap_i >= 0:
+            graphics_by_cap_idx.setdefault(best_cap_i, []).append(g)
+    return graphics_by_cap_idx
+
+
+def _compute_caption_x_bounds(
+    target_cr: Any,
+    all_caption_entries: list[tuple[int, Any, str]],
+    page_width: float,
+) -> tuple[float, float] | None:
+    """When multiple figures sit side-by-side on the same page (e.g., Nature p.2 Fig. 1 & Fig. 2),
+    compute horizontal [min_x, max_x] guard bounds so outer-label expansion never bleeds across columns."""
+    min_x = 0.0
+    max_x = page_width
+    constrained = False
+    for _bi, other_cr, _lab in all_caption_entries:
+        if other_cr == target_cr:
+            continue
+        # Only constrain against captions that sit in a genuinely separate horizontal column
+        if other_cr.x0 >= target_cr.x1 - 4.0:
+            mid = (target_cr.x1 + other_cr.x0) * 0.5
+            if mid < max_x:
+                max_x = mid
+                constrained = True
+        elif other_cr.x1 <= target_cr.x0 + 4.0:
+            mid = (other_cr.x1 + target_cr.x0) * 0.5
+            if mid > min_x:
+                min_x = mid
+                constrained = True
+    return (min_x, max_x) if constrained else None
+
+
 def _refine_figure_crop_and_masks(
     page: Any,
     raw_clip_rect: Any,
     caption_cont_bboxes: list[tuple[float, float, float, float]],
     fitz_mod: Any,
+    x_bounds: tuple[float, float] | None = None,
 ) -> tuple[Any, list[Any]]:
     """3-stage publication-grade figure crop refinement:
     1) Expand crop box to capture adjacent figure-annotation text (panel letters a/b/c, axis titles, blot lanes)
@@ -1489,7 +1603,11 @@ def _refine_figure_crop_and_masks(
         )
         words = full_text.split()
         has_body_font = blk_med_font >= body_font_ref * 0.86
-        is_prose = (has_body_font and len(full_text) >= 65 and len(words) >= 10) or bool(SECTION_HEADING_RE.match(full_text))
+        is_prose = (
+            (has_body_font and len(full_text) >= 65 and len(words) >= 10)
+            or (len(full_text) >= 110 and len(words) >= 18 and "." in full_text)
+            or bool(SECTION_HEADING_RE.match(full_text))
+        )
 
         if is_cap or is_cap_cont or is_chrome or is_prose:
             for ln in lines:
@@ -1503,16 +1621,20 @@ def _refine_figure_crop_and_masks(
                 fig_label_rects.append(br)
 
     # Stage 1: Expand work_rect to absorb nearby outer figure labels (panel letters, axis labels, blot headers)
-    for _pass in range(2):
+    min_xb = x_bounds[0] if x_bounds else 0.0
+    max_xb = x_bounds[1] if x_bounds else pw
+    for _pass in range(3):
         expanded_any = False
         probe = fitz_mod.Rect(
-            max(0.0, work_rect.x0 - 38.0),
-            max(0.0, work_rect.y0 - 28.0),
-            min(pw, work_rect.x1 + 38.0),
-            min(ph, work_rect.y1 + 28.0),
+            max(min_xb, work_rect.x0 - 44.0),
+            max(0.0, work_rect.y0 - 34.0),
+            min(max_xb, work_rect.x1 + 44.0),
+            min(ph, work_rect.y1 + 30.0),
         )
         for lr in fig_label_rects:
             if work_rect.contains(lr) or not probe.intersects(lr):
+                continue
+            if x_bounds and (lr.x0 < min_xb - 2.0 or lr.x1 > max_xb + 2.0):
                 continue
             cand = work_rect | lr
             # Reject expansion if it would pull in a NEW non-figure text line
@@ -1850,35 +1972,7 @@ def parse_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                     caption_rects.append(cr)
 
             # Assign each graphic rect on this page exclusively to its best-matching caption
-            # (handles side-by-side, L-wrapped Fig. 1, cutout Fig. 3, and standard above-caption Fig. 4!)
-            graphics_by_cap_idx: dict[int, list[Any]] = {}
-            for g in page_graphics:
-                best_cap_i = -1
-                best_dist = 1e9
-                for b_i, cr, _f_lab in caption_entries:
-                    v_overlap = min(g.y1, cr.y1) - max(g.y0, cr.y0)
-                    h_overlap = min(g.x1, cr.x1) - max(g.x0, cr.x0)
-                    if v_overlap >= 8.0:
-                        # Side-by-side, L-shaped wrap, or cutout caption (distance = horizontal gap or 0 if overlapping)
-                        h_gap = max(0.0, max(g.x0 - cr.x1, cr.x0 - g.x1))
-                        dist = h_gap * 0.5
-                    elif g.y1 <= cr.y0 + 45.0:
-                        # Graphic sits above caption
-                        v_gap = max(0.0, cr.y0 - g.y1)
-                        h_pen = 0.0 if h_overlap > -25.0 else abs(h_overlap) * 0.8
-                        dist = v_gap + h_pen
-                    elif cr.y1 <= g.y0 + 45.0:
-                        # Rare: caption sits directly above graphic
-                        v_gap = max(0.0, g.y0 - cr.y1)
-                        h_pen = 0.0 if h_overlap > -25.0 else abs(h_overlap) * 0.8
-                        dist = v_gap + h_pen + 45.0
-                    else:
-                        continue
-                    if dist < best_dist and dist <= 260.0:
-                        best_dist = dist
-                        best_cap_i = b_i
-                if best_cap_i >= 0:
-                    graphics_by_cap_idx.setdefault(best_cap_i, []).append(g)
+            graphics_by_cap_idx = _assign_graphics_to_captions(page_graphics, caption_entries, ph)
 
             # Identify blocks immediately below a caption that are split continuations of that caption
             # (e.g., Science Fig. 3 where line 1 sits in a col-1 cutout and lines 2..N sit right below across col-1-2)
@@ -2443,31 +2537,7 @@ def prepare_ai_first_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                         caption_entries.append((b_i, cr, f_lab))
                         caption_rects.append(cr)
 
-                graphics_by_cap_idx: dict[int, list[Any]] = {}
-                for g in page_graphics:
-                    best_cap_i = -1
-                    best_dist = 1e9
-                    for b_i, cr, _f_lab in caption_entries:
-                        v_overlap = min(g.y1, cr.y1) - max(g.y0, cr.y0)
-                        h_overlap = min(g.x1, cr.x1) - max(g.x0, cr.x0)
-                        if v_overlap >= 8.0:
-                            h_gap = max(0.0, max(g.x0 - cr.x1, cr.x0 - g.x1))
-                            dist = h_gap * 0.5
-                        elif g.y1 <= cr.y0 + 45.0:
-                            v_gap = max(0.0, cr.y0 - g.y1)
-                            h_pen = 0.0 if h_overlap > -25.0 else abs(h_overlap) * 0.8
-                            dist = v_gap + h_pen
-                        elif cr.y1 <= g.y0 + 45.0:
-                            v_gap = max(0.0, g.y0 - cr.y1)
-                            h_pen = 0.0 if h_overlap > -25.0 else abs(h_overlap) * 0.8
-                            dist = v_gap + h_pen + 45.0
-                        else:
-                            continue
-                        if dist < best_dist and dist <= 260.0:
-                            best_dist = dist
-                            best_cap_i = b_i
-                    if best_cap_i >= 0:
-                        graphics_by_cap_idx.setdefault(best_cap_i, []).append(g)
+                graphics_by_cap_idx = _assign_graphics_to_captions(page_graphics, caption_entries, ph)
 
                 for b_i, cr, fig_label in caption_entries:
                     norm_label = re.sub(r"\s+", " ", fig_label.lower()).replace("fig.", "figure")
@@ -2500,11 +2570,13 @@ def prepare_ai_first_pdf(payload: dict[str, Any]) -> dict[str, Any]:
 
                     if clip_rect is not None:
                         if target_page_num == page_num:
+                            xb = _compute_caption_x_bounds(cr, caption_entries, pw)
                             clip_rect, whiteout_rects = _refine_figure_crop_and_masks(
                                 target_page,
                                 clip_rect,
                                 [tuple(cr)],
                                 fitz,
+                                x_bounds=xb,
                             )
                         else:
                             clip_rect = fitz.Rect(

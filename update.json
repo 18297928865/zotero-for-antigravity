@@ -3,9 +3,9 @@
     "zotero-for-antigravity@antigravity.local": {
       "updates": [
         {
-          "version": "3.0.4",
-          "update_link": "https://github.com/18297928865/zotero-for-antigravity/releases/download/v3.0.4/zotero-for-antigravity.xpi",
-          "update_hash": "sha256:6e145c75cdb1b493a4081c6719199c56f3522bf651b28373417bc90a3cbaedb1",
+          "version": "3.0.5",
+          "update_link": "https://github.com/18297928865/zotero-for-antigravity/releases/download/v3.0.5/zotero-for-antigravity.xpi",
+          "update_hash": "sha256:597d03d90e720fb9270c10bd5dcd49e2acd326935b630d7eeeae0c7328694cca",
           "applications": {
             "zotero": {
               "strict_min_version": "7.0",
