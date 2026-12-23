@@ -654,3 +654,38 @@
   border-top: 1px solid rgba(128, 128, 128, 0.28);
   margin: 8px 0;
 }
+
+.ag-qa-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.ag-qa-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ag-qa-search-count {
+  display: none;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 10px;
+  background: rgba(37, 99, 235, 0.14);
+  color: #2563eb;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ag-qa-search-clear {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+mark.ag-qa-hit {
+  background: rgba(250, 204, 21, 0.42);
+  color: inherit;
+  padding: 0 2px;
+  border-radius: 3px;
+}

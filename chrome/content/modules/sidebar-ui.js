@@ -40,6 +40,7 @@
     pendingExtraction: null, // pre-translation extracted preview for user verification
     scrollToPage: null,
     scrollQAToLatest: false,
+    qaSearchQuery: "",
     translating: false,
     extracting: false,
     asking: false,
@@ -1257,6 +1258,90 @@
     return { text: formatted, includedTurns: chosen.length, limit };
   }
 
+  function parseQASearchTerms(query) {
+    return String(query || "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+  }
+
+  /**
+   * Filter a paper's Q&A history by space-separated keywords (case-insensitive AND match)
+   * across question, answer, quoted selection, and page tag (`p.N`).
+   */
+  function filterQAHistory(history, query) {
+    if (!Array.isArray(history)) return [];
+    const terms = parseQASearchTerms(query);
+    if (terms.length === 0) return history.slice();
+    return history.filter((turn) => {
+      if (!turn) return false;
+      const haystack = [
+        turn.question || "",
+        turn.answer || "",
+        turn.selectedText || "",
+        turn.page ? `p.${turn.page} 第${turn.page}页` : "",
+      ]
+        .join("\n")
+        .toLowerCase();
+      return terms.every((t) => haystack.includes(t));
+    });
+  }
+
+  function highlightTermsInElement(doc, container, terms) {
+    if (!container || !Array.isArray(terms) || terms.length === 0) return;
+    const escaped = terms
+      .slice()
+      .sort((a, b) => b.length - a.length)
+      .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    if (escaped.length === 0) return;
+    const re = new RegExp(`(${escaped.join("|")})`, "gi");
+
+    const textNodes = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        if (node.nodeValue && re.test(node.nodeValue)) {
+          textNodes.push(node);
+        }
+        re.lastIndex = 0;
+        return;
+      }
+      const tag = String(node.tagName || "").toUpperCase();
+      if (tag === "MARK" || tag === "BUTTON" || tag === "INPUT" || tag === "SCRIPT" || tag === "STYLE") {
+        return;
+      }
+      const kids = node.childNodes;
+      if (kids && kids.length) {
+        for (let i = 0; i < kids.length; i++) walk(kids[i]);
+      }
+    };
+    walk(container);
+
+    for (const tn of textNodes) {
+      const parent = tn.parentNode;
+      if (!parent) continue;
+      const text = tn.nodeValue || "";
+      re.lastIndex = 0;
+      let lastIdx = 0;
+      let m;
+      const frag = doc.createDocumentFragment();
+      while ((m = re.exec(text)) !== null) {
+        if (m.index > lastIdx) {
+          frag.appendChild(doc.createTextNode(text.slice(lastIdx, m.index)));
+        }
+        const mark = el(doc, "mark", { className: "ag-qa-hit" }, m[0]);
+        frag.appendChild(mark);
+        lastIdx = m.index + m[0].length;
+        if (m[0].length === 0) re.lastIndex++;
+      }
+      if (lastIdx < text.length) {
+        frag.appendChild(doc.createTextNode(text.slice(lastIdx)));
+      }
+      parent.replaceChild(frag, tn);
+    }
+  }
+
   async function renderQATab(doc, panel, parentItem) {
     const paperKey = parentItem.key;
     const settings = NS.Config.loadSettings();
@@ -1350,19 +1435,97 @@
     const qaStatus = el(doc, "div", { className: "ag-status", style: "display:none;" });
     panel.appendChild(qaStatus);
 
+    // Search bar for Q&A history (live client-side filter, preserves input focus & composer draft)
+    const searchRow = el(doc, "div", {
+      className: "ag-qa-search-row",
+    });
+    const qaSearchInput = el(doc, "input", {
+      type: "search",
+      className: "ag-input ag-qa-search-input",
+      placeholder: "搜索本篇问答（问题 / 回答 / 引用，空格分多词）...",
+      value: uiState.qaSearchQuery || "",
+    });
+    const qaMatchBadge = el(doc, "span", { className: "ag-qa-search-count" }, "");
+    const qaClearBtn = el(
+      doc,
+      "button",
+      {
+        type: "button",
+        className: "ag-link-btn ag-qa-search-clear",
+        style: "display:none;",
+        onClick: () => {
+          qaSearchInput.value = "";
+          uiState.qaSearchQuery = "";
+          renderChatCards("");
+          qaSearchInput.focus();
+        },
+      },
+      "清空"
+    );
+    searchRow.appendChild(qaSearchInput);
+    searchRow.appendChild(qaMatchBadge);
+    searchRow.appendChild(qaClearBtn);
+    if (history.length > 0) {
+      panel.appendChild(searchRow);
+    }
+
     // Chat history list
     const list = el(doc, "div", { className: "ag-chat-list" });
-    if (history.length === 0) {
-      list.appendChild(
-        el(
-          doc,
-          "div",
-          { className: "ag-hint-card" },
-          "已自动识别当前文献！你可以：\n• 直接就整篇论文向 AI 提问\n• 在 PDF 中划词后点「问 Antigravity」\n• 在 PDF 中框选图片标注后右键「用此图片问 AI」\n• 在下方输入框直接 Ctrl+V 粘贴截图提问"
-        )
-      );
-    } else {
-      for (const turn of history) {
+    const renderChatCards = (rawQuery) => {
+      list.replaceChildren();
+      const qStr = String(rawQuery || "");
+      const terms = parseQASearchTerms(qStr);
+      const filtered = filterQAHistory(history, qStr);
+
+      if (terms.length > 0) {
+        qaMatchBadge.textContent = `${filtered.length}/${history.length}`;
+        qaMatchBadge.style.display = "inline-block";
+        qaClearBtn.style.display = "inline-block";
+      } else {
+        qaMatchBadge.textContent = "";
+        qaMatchBadge.style.display = "none";
+        qaClearBtn.style.display = "none";
+      }
+
+      if (history.length === 0) {
+        list.appendChild(
+          el(
+            doc,
+            "div",
+            { className: "ag-hint-card" },
+            "已自动识别当前文献！你可以：\n• 直接就整篇论文向 AI 提问\n• 在 PDF 中划词后点「问 Antigravity」\n• 在 PDF 中框选图片标注后右键「用此图片问 AI」\n• 在下方输入框直接 Ctrl+V 粘贴截图提问"
+          )
+        );
+        return;
+      }
+
+      if (filtered.length === 0) {
+        const emptyCard = el(doc, "div", { className: "ag-hint-card" });
+        emptyCard.appendChild(
+          el(doc, "div", { style: "margin-bottom:6px;" }, `未找到包含「${qStr.trim()}」的问答记录（共 ${history.length} 条）。`)
+        );
+        emptyCard.appendChild(
+          el(
+            doc,
+            "button",
+            {
+              type: "button",
+              className: "ag-btn",
+              onClick: () => {
+                qaSearchInput.value = "";
+                uiState.qaSearchQuery = "";
+                renderChatCards("");
+                qaSearchInput.focus();
+              },
+            },
+            "清空搜索条件"
+          )
+        );
+        list.appendChild(emptyCard);
+        return;
+      }
+
+      for (const turn of filtered) {
         const card = el(doc, "div", { className: "ag-qa-card" });
 
         const qHead = el(doc, "div", { className: "ag-qa-head" });
@@ -1406,16 +1569,16 @@
         card.appendChild(qHead);
 
         if (turn.selectedText) {
-          card.appendChild(
-            el(
-              doc,
-              "div",
-              { className: "ag-qa-quote" },
-              `引用${turn.page ? ` (p.${turn.page})` : ""}：${turn.selectedText.slice(0, 220)}${
-                turn.selectedText.length > 220 ? "…" : ""
-              }`
-            )
+          const quoteDiv = el(
+            doc,
+            "div",
+            { className: "ag-qa-quote" },
+            `引用${turn.page ? ` (p.${turn.page})` : ""}：${turn.selectedText.slice(0, 220)}${
+              turn.selectedText.length > 220 ? "…" : ""
+            }`
           );
+          if (terms.length > 0) highlightTermsInElement(doc, quoteDiv, terms);
+          card.appendChild(quoteDiv);
         }
         if (turn.imagePaths && turn.imagePaths.length > 0) {
           const thumbRow = el(doc, "div", { className: "ag-thumb-row" });
@@ -1431,13 +1594,32 @@
           card.appendChild(thumbRow);
         }
 
-        card.appendChild(el(doc, "div", { className: "ag-qa-q" }, "Q：" + turn.question));
+        const qDiv = el(doc, "div", { className: "ag-qa-q" }, "Q：" + turn.question);
+        if (terms.length > 0) highlightTermsInElement(doc, qDiv, terms);
+        card.appendChild(qDiv);
+
         const ansDiv = el(doc, "div", { className: "ag-qa-a ag-md-body" });
         renderRichMarkdownInto(doc, ansDiv, turn.answer || "");
+        if (terms.length > 0) highlightTermsInElement(doc, ansDiv, terms);
         card.appendChild(ansDiv);
         list.appendChild(card);
       }
-    }
+    };
+
+    qaSearchInput.addEventListener("input", () => {
+      uiState.qaSearchQuery = qaSearchInput.value || "";
+      renderChatCards(uiState.qaSearchQuery);
+    });
+    qaSearchInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && qaSearchInput.value) {
+        ev.preventDefault();
+        qaSearchInput.value = "";
+        uiState.qaSearchQuery = "";
+        renderChatCards("");
+      }
+    });
+
+    renderChatCards(uiState.qaSearchQuery);
     panel.appendChild(list);
 
     // Pending context chips (selected quote + attached images)
@@ -1669,6 +1851,7 @@
             uiState.pendingQuote = "";
             uiState.pendingPage = null;
             uiState.pendingImages = [];
+            uiState.qaSearchQuery = "";
             uiState.scrollQAToLatest = true;
             await renderCurrentView();
           } catch (err) {
@@ -2089,6 +2272,7 @@
           uiState.lastLookupHit = null;
           uiState.pendingExtraction = null;
           uiState.selectedPdfKey = null;
+          uiState.qaSearchQuery = "";
         }
         if (item && item.isAttachment && item.isAttachment()) {
           if (item.attachmentContentType === "application/pdf") {
@@ -2158,5 +2342,6 @@
     renderRichMarkdownInto,
     isReferenceParagraph,
     buildQAConversationContext,
+    filterQAHistory,
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

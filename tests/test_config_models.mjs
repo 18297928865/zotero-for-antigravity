@@ -489,3 +489,52 @@ test("SidebarUI.parseMarkdownTableBlock parses exact GFM table (with bold/italic
   assert.ok(created.some((n) => n.tagName === "TBODY"));
   assert.ok(created.some((n) => n.tagName === "HR" && n.className === "ag-md-hr"));
 });
+
+test("SidebarUI.filterQAHistory supports case-insensitive multi-keyword AND search across question, answer, quote, and page", () => {
+  const agSidebar = loadModules(["chrome/content/modules/sidebar-ui.js"]);
+  const history = [
+    {
+      id: "qa_1",
+      question: "MAB21L2 和 MAB21L1 为什么对 HUSH 敏感性不同？",
+      answer: "MAB21L2 位于 4q31.3（LRBA 内含子），不受 HUSH 抑制；MAB21L1 位于 13q13.3（NBEA 内含子）。",
+      selectedText: "MAB21L2 escapes HUSH-mediated silencing",
+      page: 3,
+    },
+    {
+      id: "qa_2",
+      question: "OMA1 切割 DELE1 后如何激活 HRI？",
+      answer: "DELE1-S 释放到胞质后结合并激活 eIF2α 激酶 HRI，进而诱导 ATF4 和 CHOP。",
+      selectedText: "OMA1-dependent cleavage of DELE1 relays mitochondrial stress",
+      page: 4,
+    },
+    {
+      id: "qa_3",
+      question: "这篇文章的局限性是什么？",
+      answer: "主要使用 HAP1 单倍体细胞系，需在原代细胞或体内模型验证。",
+      selectedText: "",
+      page: null,
+    },
+  ];
+
+  assert.equal(agSidebar.SidebarUI.filterQAHistory(history, "").length, 3);
+  assert.equal(agSidebar.SidebarUI.filterQAHistory(history, "   ").length, 3);
+
+  const r1 = agSidebar.SidebarUI.filterQAHistory(history, "mab21l2 4q31.3");
+  assert.equal(r1.length, 1);
+  assert.equal(r1[0].id, "qa_1");
+
+  const r2 = agSidebar.SidebarUI.filterQAHistory(history, "p.4 dele1");
+  assert.equal(r2.length, 1);
+  assert.equal(r2[0].id, "qa_2");
+
+  const r3 = agSidebar.SidebarUI.filterQAHistory(history, "escapes silencing");
+  assert.equal(r3.length, 1);
+  assert.equal(r3[0].id, "qa_1");
+
+  const r4 = agSidebar.SidebarUI.filterQAHistory(history, "HAP1 原代");
+  assert.equal(r4.length, 1);
+  assert.equal(r4[0].id, "qa_3");
+
+  const rNone = agSidebar.SidebarUI.filterQAHistory(history, "MAB21L2 DELE1");
+  assert.equal(rNone.length, 0);
+});
