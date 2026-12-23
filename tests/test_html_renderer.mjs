@@ -550,3 +550,52 @@ Fig. 1 | OMA1 在线粒体应激下剪切 DELE1 并激活 HRI。a，免疫印迹
   assert.ok(articleBody.includes('class="ag-zoom-toggle"'), "Figure plate must include checkbox zoom toggle");
   assert.ok(articleBody.includes('class="ag-zoom-wrap"'), "Figure plate must wrap img inside label for zero-JS click zoom");
 });
+
+test("rebindFiguresAndLayout places side-by-side Fig. 1 (left) & Fig. 2 (right) in band 0 and full-width Fig. 3 in band 0 above 2-col body", () => {
+  const layoutProfile = {
+    layoutType: "two-column",
+    layoutLabel: "双栏排版",
+    pageCount: 3,
+    pageLayouts: [
+      { page: 2, columnCount: 2 },
+      { page: 3, columnCount: 2 },
+    ],
+  };
+  const paras = [
+    { id: "P0011", page: 2, isCaption: true, figureLabel: "Fig. 1", zh: "Fig. 1 | 图一图注很长很长……" },
+    { id: "P0012", page: 2, isCaption: true, figureLabel: "Fig. 2", zh: "Fig. 2 | 图二图注也很长……" },
+    { id: "P0013", page: 2, isCaption: false, zh: "正文第一段内容，讨论 HRI 激酶。" },
+    { id: "P0014", page: 2, isCaption: false, zh: "正文第二段内容，讨论 DELE1 筛选。" },
+    { id: "P0015", page: 2, isCaption: false, zh: "正文第三段内容，讨论 AAVS1 整合。" },
+    { id: "P0016", page: 3, isCaption: true, figureLabel: "Fig. 3", zh: "Fig. 3 | 通栏宽图图注。" },
+    { id: "P0017", page: 3, isCaption: false, zh: "第3页正文左栏。" },
+    { id: "P0018", page: 3, isCaption: false, zh: "第3页正文右栏。" },
+  ];
+  const figs = [
+    { id: "FIG_01", label: "Fig. 1", page: 2, column: "left", dataUri: "data:image/png;base64,iVBORw0KGgo=" },
+    { id: "FIG_02", label: "Fig. 2", page: 2, column: "right", dataUri: "data:image/png;base64,iVBORw0KGgo=" },
+    { id: "FIG_03", label: "Fig. 3", page: 3, column: "full", dataUri: "data:image/png;base64,iVBORw0KGgo=" },
+  ];
+
+  const res = AG.Translator.rebindFiguresAndLayout(paras, figs, layoutProfile, 1);
+  const p11 = res.paragraphs.find((p) => p.id === "P0011");
+  const p12 = res.paragraphs.find((p) => p.id === "P0012");
+  const p13 = res.paragraphs.find((p) => p.id === "P0013");
+  const p15 = res.paragraphs.find((p) => p.id === "P0015");
+  const p16 = res.paragraphs.find((p) => p.id === "P0016");
+  const p17 = res.paragraphs.find((p) => p.id === "P0017");
+
+  // Page 2: Fig. 1 (left) and Fig. 2 (right) side-by-side in band 0; body prose in band 1 below!
+  assert.equal(p11.column, "left");
+  assert.equal(p11.bandIndex, 0);
+  assert.equal(p12.column, "right");
+  assert.equal(p12.bandIndex, 0);
+  assert.equal(p13.bandIndex, 1);
+  assert.equal(p15.bandIndex, 1);
+
+  // Page 3: full-width Fig. 3 in band 0 (full); body prose in band 1 below!
+  assert.equal(p16.column, "full");
+  assert.equal(p16.bandIndex, 0);
+  assert.equal(p17.bandIndex, 1);
+  assert.equal(res.figures.find((f) => f.label === "Fig. 2").column, "right");
+});

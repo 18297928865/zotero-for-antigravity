@@ -837,70 +837,144 @@
         }
       }
 
-      // 2. Lossless monotonic column fill-in matching original 1/2/3-column page layout
-      if (colCount <= 1 || pageParas.length <= 1) {
-        for (const p of pageParas) {
-          p.column = "full";
-          p.bandIndex = 0;
-        }
-        continue;
-      }
-
-      // Keep title (and front-matter author/abstract on page 1 if present) full-width in band 0
-      let bodyStartIdx = 0;
-      if (pg === minPage && pageParas[0] && (pageParas[0].blockRole === "title" || pageParas[0].isHeading)) {
-        pageParas[0].column = "full";
-        pageParas[0].bandIndex = 0;
-        bodyStartIdx = 1;
-      }
-
-      const bodyParas = pageParas.slice(bodyStartIdx);
-      if (bodyParas.length === 0) continue;
-
-      const totalWeight = bodyParas.reduce((acc, p) => acc + Math.max(40, (p.zh || "").length), 0);
-      const colNames = colCount === 3 ? ["col-1", "col-2", "col-3"] : ["left", "right"];
-      let cumWeight = 0;
-      const bodyBand = bodyStartIdx > 0 ? 1 : 0;
-
-      for (let i = 0; i < bodyParas.length; i++) {
-        const p = bodyParas[i];
-        const w = Math.max(40, (p.zh || "").length);
-        const ratio = (cumWeight + w * 0.45) / Math.max(1, totalWeight);
-        const colIdx = Math.min(colNames.length - 1, Math.floor(ratio * colNames.length));
-        p.column = colNames[colIdx];
-        p.bandIndex = bodyBand;
-        cumWeight += w;
-      }
+      // 2. Lossless layout fill-in handled cleanly after matching figures below
     }
 
-    // Bind cropped high-resolution figures cleanly onto AI's translated captions
+    const bound = rebindFiguresAndLayout(paragraphs, figures, layoutProfile, minPage);
+    return { paragraphs: bound.paragraphs, figures: bound.figures };
+  }
+
+  /**
+   * Re-bind cropped figures onto translated caption paragraphs and assign true geometric page bands & columns:
+   * - Full-width figures (e.g., Nature Fig. 3 / Fig. 4) span full width in band 0 above 2-col body (band 1)
+   * - Side-by-side figures (e.g., Nature p.2 Fig. 1 left + Fig. 2 right) sit side-by-side in band 0 above 2-col body (band 1)
+   * - Remaining body prose distributes monotonically and losslessly across the page's 1/2/3 columns (0% dropped paragraphs!)
+   */
+  function rebindFiguresAndLayout(paragraphs, figures, layoutProfile, minPage = 1) {
+    const paras = Array.isArray(paragraphs) ? paragraphs : [];
+    const pageLayoutByNum = new Map();
+    for (const pl of (layoutProfile && layoutProfile.pageLayouts) || []) {
+      if (pl && pl.page) pageLayoutByNum.set(Number(pl.page), pl);
+    }
+
+    // 1. Match each cropped figure to its translated caption paragraph by normalized figure label
+    const figByCaptionPid = new Map();
     const boundFigures = [];
-    const translatedPagesSet = new Set(paragraphs.map((p) => Number(p.page)));
+    const translatedPagesSet = new Set(paras.map((p) => Number(p.page)));
+
     for (const fig of figures || []) {
       const figCopy = { ...fig };
       const targetKey = normalizeFigureLabelKey(figCopy.label || "");
       let matchCap = null;
       if (targetKey) {
         matchCap =
-          paragraphs.find((p) => p.isCaption && normalizeFigureLabelKey(p.figureLabel) === targetKey) ||
-          paragraphs.find(
-            (p) => p.isCaption && normalizeFigureLabelKey(p.zh.slice(0, 48)).startsWith(targetKey)
-          );
+          paras.find((p) => p.isCaption && normalizeFigureLabelKey(p.figureLabel) === targetKey) ||
+          paras.find((p) => p.isCaption && normalizeFigureLabelKey((p.zh || "").slice(0, 48)).startsWith(targetKey));
       }
       if (matchCap) {
         figCopy.captionParagraphId = matchCap.id;
         figCopy.afterParagraphId = matchCap.id;
         figCopy.captionPage = matchCap.page;
-        figCopy.page = matchCap.page; // keep figure plate paired directly with its caption on that page
-        figCopy.column = matchCap.column;
-        figCopy.bandIndex = matchCap.bandIndex;
+        figCopy.page = matchCap.page;
+        figByCaptionPid.set(matchCap.id, figCopy);
         boundFigures.push(figCopy);
       } else if (translatedPagesSet.has(Number(figCopy.page))) {
         boundFigures.push(figCopy);
       }
     }
 
-    return { paragraphs, figures: boundFigures };
+    // 2. Assign true geometric bands & columns per page
+    const byPage = new Map();
+    for (const p of paras) {
+      const pg = Number(p.page) || 1;
+      if (!byPage.has(pg)) byPage.set(pg, []);
+      byPage.get(pg).push(p);
+    }
+
+    for (const [pg, pageParas] of byPage.entries()) {
+      const pl = pageLayoutByNum.get(pg);
+      const colCount = (pl && Number(pl.columnCount)) || 1;
+
+      if (colCount <= 1 || pageParas.length <= 1) {
+        for (const p of pageParas) {
+          p.column = "full";
+          p.bandIndex = 0;
+          const f = figByCaptionPid.get(p.id);
+          if (f) {
+            f.column = "full";
+            f.bandIndex = 0;
+          }
+        }
+        continue;
+      }
+
+      // Separate page-top title (on first page) and figure-caption blocks from body prose
+      const titleParas = [];
+      const captionParas = [];
+      const bodyParas = [];
+      for (let i = 0; i < pageParas.length; i++) {
+        const p = pageParas[i];
+        if (pg === minPage && i === 0 && (p.blockRole === "title" || p.isHeading)) {
+          titleParas.push(p);
+        } else if (p.isCaption && figByCaptionPid.has(p.id)) {
+          captionParas.push(p);
+        } else {
+          bodyParas.push(p);
+        }
+      }
+
+      let nextBand = 0;
+      for (const tp of titleParas) {
+        tp.column = "full";
+        tp.bandIndex = nextBand;
+      }
+      if (titleParas.length > 0) nextBand++;
+
+      // Place figure plates + their captions in their real PDF geometric columns!
+      if (captionParas.length > 0) {
+        const figBand = nextBand;
+        const fullCaps = [];
+        const sideCaps = [];
+        for (const cp of captionParas) {
+          const f = figByCaptionPid.get(cp.id);
+          const geoCol = (f && f.column) || "full";
+          if (geoCol === "full") fullCaps.push({ cp, f });
+          else sideCaps.push({ cp, f, geoCol });
+        }
+        for (const { cp, f } of fullCaps) {
+          cp.column = "full";
+          cp.bandIndex = figBand;
+          f.column = "full";
+          f.bandIndex = figBand;
+        }
+        const sideBand = fullCaps.length > 0 ? figBand + 1 : figBand;
+        for (const { cp, f, geoCol } of sideCaps) {
+          cp.column = geoCol;
+          cp.bandIndex = sideBand;
+          f.column = geoCol;
+          f.bandIndex = sideBand;
+        }
+        nextBand = sideCaps.length > 0 ? sideBand + 1 : figBand + 1;
+      }
+
+      // Distribute body prose monotonically and losslessly across the page's columns
+      if (bodyParas.length > 0) {
+        const totalWeight = bodyParas.reduce((acc, p) => acc + Math.max(40, (p.zh || "").length), 0);
+        const colNames = colCount === 3 ? ["col-1", "col-2", "col-3"] : ["left", "right"];
+        let cumWeight = 0;
+        for (let i = 0; i < bodyParas.length; i++) {
+          const p = bodyParas[i];
+          const w = Math.max(40, (p.zh || "").length);
+          const ratio = (cumWeight + w * 0.45) / Math.max(1, totalWeight);
+          const colIdx = Math.min(colNames.length - 1, Math.floor(ratio * colNames.length));
+          p.column = colNames[colIdx];
+          p.bandIndex = nextBand;
+          cumWeight += w;
+        }
+      }
+    }
+
+    return { paragraphs: paras, figures: boundFigures };
   }
 
   async function buildPostSummary({ title, alignedParagraphs, preset, providerId, model }) {
@@ -1910,6 +1984,89 @@
     return { ok: true, attachment };
   }
 
+  /**
+   * Re-crop ONLY the figures from the original PDF using the latest Python cropper + re-bind figure layout
+   * and rebuild the translated HTML attachment — ZERO AI calls, keeps 100% of existing translated text!
+   */
+  async function recropFiguresOnly(item, options = {}) {
+    const { parentItem, pdfAttachment } = resolveParentAndPdf(item, options.pdfAttachmentKey || null);
+    if (!parentItem || !pdfAttachment) {
+      throw new Error("未找到对应的文献条目或本地 PDF 附件。");
+    }
+    const paperKey = parentItem.key;
+    const pdfKey = options.pdfAttachmentKey || pdfAttachment.key;
+    const alignment = await NS.MemoryManager.loadAlignment(paperKey, pdfKey);
+    if (!alignment || !Array.isArray(alignment.paragraphs) || alignment.paragraphs.length === 0) {
+      throw new Error("未找到本地已缓存的译文数据，请先执行一次全文翻译。");
+    }
+    const pdfPath = await pdfAttachment.getFilePathAsync();
+    if (!pdfPath || !(await IOUtils.exists(pdfPath))) {
+      throw new Error("原 PDF 文件不存在于本地磁盘，无法重新裁剪插图。");
+    }
+
+    const settings = NS.Config.loadSettings();
+    const cacheKey = NS.MemoryManager.makeCacheKey(paperKey, pdfKey);
+    const cacheDir = await NS.MemoryManager.getPaperCacheDir(cacheKey);
+
+    const prep = await NS.Bridge.invokeBridge({
+      action: "prepare-ai-first-pdf",
+      pdfPath,
+      cacheDir,
+      extractFigures: true,
+      renderPages: false,
+      figureDpi: Number(settings.figureDpi || 150),
+      maxPages: 60,
+    });
+    if (!prep || !prep.ok) {
+      throw new Error((prep && prep.error) || "重新裁剪插图失败，请确认 PyMuPDF 可用。");
+    }
+
+    const layoutProfile = prep.layoutProfile || alignment.layoutProfile || null;
+    const minPage = Math.min(...alignment.paragraphs.map((p) => Number(p.page) || 1));
+    const rebound = rebindFiguresAndLayout(alignment.paragraphs, prep.figures || [], layoutProfile, minPage);
+
+    alignment.layoutProfile = layoutProfile;
+    alignment.paragraphs = rebound.paragraphs;
+    alignment.figures = rebound.figures;
+    await NS.MemoryManager.saveAlignment(paperKey, alignment, pdfKey);
+
+    const figuresForHtml = [];
+    for (const fig of rebound.figures) {
+      let dataUri = "";
+      if (fig.imagePath && (await IOUtils.exists(fig.imagePath))) {
+        const b64 = await NS.AIClient.readFileAsBase64(fig.imagePath);
+        const mime = NS.AIClient.guessMimeType(fig.imagePath);
+        dataUri = `data:${mime};base64,${b64}`;
+      }
+      figuresForHtml.push({ ...fig, dataUri });
+    }
+
+    const paperTitle = alignment.title || (parentItem.getField && parentItem.getField("title")) || "Untitled";
+    const allPdfs = listPdfAttachments(parentItem);
+    const pdfLabel = alignment.pdfLabel || getAttachmentDisplayName(pdfAttachment);
+    const attachBaseName = allPdfs.length > 1 && pdfLabel ? pdfLabel.replace(/\.pdf$/i, "") : paperTitle;
+
+    const htmlContent = NS.HtmlRenderer.renderTranslatedHtml({
+      title: paperTitle,
+      meta: {
+        parentItemKey: paperKey,
+        pdfAttachmentKey: pdfKey,
+        model: alignment.model || "Antigravity",
+        providerId: alignment.providerId || "antigravity",
+        translatedAt: new Date(alignment.translatedAt || Date.now()).toLocaleString(),
+      },
+      layoutProfile,
+      preserveOriginalLayout: settings.preserveOriginalLayout !== false,
+      paragraphs: rebound.paragraphs,
+      figures: figuresForHtml,
+      postSummary: alignment.postSummary || "",
+    });
+
+    await IOUtils.writeUTF8(PathUtils.join(cacheDir, "translation.html"), htmlContent);
+    const attachment = await attachTranslatedHtmlToZotero(parentItem, htmlContent, attachBaseName, pdfKey);
+    return { ok: true, figureCount: rebound.figures.length, attachment };
+  }
+
   NS.Translator = {
     TRANSLATION_TAG,
     SOURCE_PDF_TAG_PREFIX,
@@ -1927,8 +2084,10 @@
     buildAIFirstPageBatches,
     buildAIFirstPrompt,
     parseAndPostAlignAIFirstOutput,
+    rebindFiguresAndLayout,
     extractPaperForReview,
     translatePaperItem,
     rerenderTranslationAttachment,
+    recropFiguresOnly,
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

@@ -2403,6 +2403,7 @@ def prepare_ai_first_pdf(payload: dict[str, Any]) -> dict[str, Any]:
     pdf_path = payload.get("pdfPath")
     cache_dir = payload.get("cacheDir")
     extract_figures = bool(payload.get("extractFigures", True))
+    render_pages = bool(payload.get("renderPages", True))
     figure_dpi = int(payload.get("figureDpi", 150))
     page_render_dpi = int(payload.get("pageRenderDpi", 128))
     max_pages = int(payload.get("maxPages", 60))
@@ -2449,25 +2450,26 @@ def prepare_ai_first_pdf(payload: dict[str, Any]) -> dict[str, Any]:
             pw = float(page.rect.width)
             ph = float(page.rect.height)
 
-            # 1. Render crisp full-page image for multimodal AI native reading
-            pg_img_path = pages_dir / f"page_{page_num:02d}{ext_img}"
-            pg_dims = _crop_and_save_figure(
-                page,
-                page.rect,
-                pg_img_path,
-                dpi=page_render_dpi,
-                max_width=1280,
-                fitz_mod=fitz,
-            )
-            if pg_dims:
-                page_images.append(
-                    {
-                        "page": page_num,
-                        "path": str(pg_img_path),
-                        "width": pg_dims[0],
-                        "height": pg_dims[1],
-                    }
+            # 1. Render crisp full-page image for multimodal AI native reading (skipped when renderPages=False, e.g., figure-only recrop)
+            if render_pages:
+                pg_img_path = pages_dir / f"page_{page_num:02d}{ext_img}"
+                pg_dims = _crop_and_save_figure(
+                    page,
+                    page.rect,
+                    pg_img_path,
+                    dpi=page_render_dpi,
+                    max_width=1280,
+                    fitz_mod=fitz,
                 )
+                if pg_dims:
+                    page_images.append(
+                        {
+                            "page": page_num,
+                            "path": str(pg_img_path),
+                            "width": pg_dims[0],
+                            "height": pg_dims[1],
+                        }
+                    )
 
             # 2. Extract UNFILTERED raw PyMuPDF text blocks + pure geometric layout skeleton
             p_dict = page.get_text("dict")
@@ -2602,12 +2604,31 @@ def prepare_ai_first_pdf(payload: dict[str, Any]) -> dict[str, Any]:
                             is_extended = bool(
                                 re.search(r"(?:extended\s+data|supplementary|supplemental)", fig_label, re.I)
                             )
+                            tpw = max(1.0, float(target_page.rect.width))
+                            fig_width_ratio = clip_rect.width / tpw
+                            fig_cx = (clip_rect.x0 + clip_rect.x1) * 0.5
+                            if lay_info.get("columnCount", 1) == 1 or fig_width_ratio >= 0.58:
+                                fig_col = "full"
+                            elif lay_info.get("columnCount", 1) == 3:
+                                g1_f, g2_f = lay_info.get("gutters", [tpw / 3.0, tpw * 2.0 / 3.0])
+                                if clip_rect.x0 < g1_f and clip_rect.x1 > g1_f and clip_rect.x1 <= g2_f + 16:
+                                    fig_col = "col-1-2"
+                                elif clip_rect.x0 >= g1_f - 16 and clip_rect.x0 < g2_f and clip_rect.x1 > g2_f:
+                                    fig_col = "col-2-3"
+                                elif fig_cx <= g1_f:
+                                    fig_col = "col-1"
+                                elif fig_cx <= g2_f:
+                                    fig_col = "col-2"
+                                else:
+                                    fig_col = "col-3"
+                            else:
+                                fig_col = "left" if fig_cx <= tpw * 0.5 else "right"
                             figures.append(
                                 {
                                     "id": f"FIG_{len(figures) + 1:02d}",
                                     "label": fig_label,
                                     "isMainFigure": not is_extended,
-                                    "column": "full",
+                                    "column": fig_col,
                                     "bandIndex": 0,
                                     "subBandIndex": 0,
                                     "caption": blk["text"],

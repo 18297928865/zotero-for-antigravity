@@ -305,6 +305,33 @@ function registerContextMenus(id, chromeBase) {
           },
           {
             menuType: "menuitem",
+            l10nID: "zotero-antigravity-menu-recrop-figures",
+            onCommand: async (_event, context) => {
+              const item = (context && context.items && context.items[0]) || getSelectedPrimaryItem();
+              if (!item) return;
+              const { parentItem, pdfAttachment } = Zotero.Antigravity.Translator.resolveParentAndPdf(item);
+              const pw = new Zotero.ProgressWindow({ closeOnClick: true });
+              pw.changeHeadline("Zotero for Antigravity");
+              pw.addDescription("正在仅重新裁剪原 PDF 高清插图并重建图表排版（免 AI）...");
+              pw.show();
+              try {
+                const res = await Zotero.Antigravity.Translator.recropFiguresOnly(parentItem || item, {
+                  pdfAttachmentKey: pdfAttachment ? pdfAttachment.key : null,
+                });
+                pw.addDescription(`✓ 已重新裁剪并回填 ${res.figureCount || 0} 张高清插图！`);
+                pw.startCloseTimer(3500);
+                Zotero.Antigravity.SidebarUI.refreshActiveSidebar((parentItem || item).key);
+                if (res && res.attachment && Zotero.Reader && Zotero.Reader.open) {
+                  Zotero.Reader.open(res.attachment.id);
+                }
+              } catch (err) {
+                pw.addDescription("失败：" + (err && err.message ? err.message : String(err)));
+                pw.startCloseTimer(6000);
+              }
+            },
+          },
+          {
+            menuType: "menuitem",
             l10nID: "zotero-antigravity-menu-ask-ai",
             onCommand: (_event, context) => {
               const item = (context && context.items && context.items[0]) || getSelectedPrimaryItem();

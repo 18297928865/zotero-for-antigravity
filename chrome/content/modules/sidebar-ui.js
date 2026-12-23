@@ -45,43 +45,127 @@
   };
 
   /**
-   * Normalize accidental raw LaTeX inline symbols into crisp Unicode / <sup> / <sub> before DOM tokenization.
+   * Convert a LaTeX math expression (inside $$...$$ or $...$) into clean readable Unicode + <sup>/<sub>.
+   */
+  function convertLatexMathExpr(expr) {
+    let s = String(expr || "");
+    // Unwrap \text{...}, \mathrm{...}, \mathbf{...}, \textbf{...}, \textit{...}, \operatorname{...}
+    for (let pass = 0; pass < 4; pass++) {
+      const next = s.replace(
+        /\\(?:text|mathrm|mathbf|textbf|textit|mathit|mathsf|mathtt|operatorname)\s*\{([^{}]*)\}/g,
+        "$1"
+      );
+      if (next === s) break;
+      s = next;
+    }
+    // Simple fractions and square roots
+    s = s.replace(/\\d?frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, "($1)/($2)");
+    s = s.replace(/\\sqrt\s*\{([^{}]+)\}/g, "√($1)");
+    // Labeled arrows
+    s = s.replace(/\\xrightarrow\s*(?:\[[^\]]*\])?\s*\{([^{}]*)\}/g, (_, lbl) => (lbl.trim() ? ` —(${lbl.trim()})→ ` : " → "));
+    s = s.replace(/\\xleftarrow\s*(?:\[[^\]]*\])?\s*\{([^{}]*)\}/g, (_, lbl) => (lbl.trim() ? ` ←(${lbl.trim()})— ` : " ← "));
+
+    const cmdMap = [
+      [/\\longrightarrow\b/g, " → "],
+      [/\\longleftarrow\b/g, " ← "],
+      [/\\longleftrightarrow\b/g, " ↔ "],
+      [/\\Longrightarrow\b/g, " ⇒ "],
+      [/\\Longleftarrow\b/g, " ⇐ "],
+      [/\\Longleftrightarrow\b/g, " ⇔ "],
+      [/\\rightleftharpoons\b|\\leftrightharpoons\b/g, " ⇄ "],
+      [/\\rightarrow\b|\\to\b/g, " → "],
+      [/\\leftarrow\b/g, " ← "],
+      [/\\leftrightarrow\b/g, " ↔ "],
+      [/\\Rightarrow\b/g, " ⇒ "],
+      [/\\Leftarrow\b/g, " ⇐ "],
+      [/\\uparrow\b/g, "↑"],
+      [/\\downarrow\b/g, "↓"],
+      [/\\pm\b/g, "±"],
+      [/\\mp\b/g, "∓"],
+      [/\\times\b/g, "×"],
+      [/\\cdot\b/g, "·"],
+      [/\\div\b/g, "÷"],
+      [/\\alpha\b/g, "α"],
+      [/\\beta\b/g, "β"],
+      [/\\gamma\b/g, "γ"],
+      [/\\delta\b/g, "δ"],
+      [/\\varepsilon\b|\\epsilon\b/g, "ε"],
+      [/\\zeta\b/g, "ζ"],
+      [/\\eta\b/g, "η"],
+      [/\\theta\b/g, "θ"],
+      [/\\iota\b/g, "ι"],
+      [/\\kappa\b/g, "κ"],
+      [/\\lambda\b/g, "λ"],
+      [/\\mu\b/g, "μ"],
+      [/\\nu\b/g, "ν"],
+      [/\\xi\b/g, "ξ"],
+      [/\\pi\b/g, "π"],
+      [/\\rho\b/g, "ρ"],
+      [/\\sigma\b/g, "σ"],
+      [/\\tau\b/g, "τ"],
+      [/\\varphi\b|\\phi\b/g, "φ"],
+      [/\\chi\b/g, "χ"],
+      [/\\psi\b/g, "ψ"],
+      [/\\omega\b/g, "ω"],
+      [/\\Gamma\b/g, "Γ"],
+      [/\\Delta\b/g, "Δ"],
+      [/\\Theta\b/g, "Θ"],
+      [/\\Lambda\b/g, "Λ"],
+      [/\\Pi\b/g, "Π"],
+      [/\\Sigma\b/g, "Σ"],
+      [/\\Phi\b/g, "Φ"],
+      [/\\Psi\b/g, "Ψ"],
+      [/\\Omega\b/g, "Ω"],
+      [/\\dagger\b/g, "†"],
+      [/\\ddagger\b/g, "‡"],
+      [/\\leq\b|\\le\b/g, "≤"],
+      [/\\geq\b|\\ge\b/g, "≥"],
+      [/\\approx\b/g, "≈"],
+      [/\\neq\b|\\ne\b/g, "≠"],
+      [/\\equiv\b/g, "≡"],
+      [/\\propto\b/g, "∝"],
+      [/\\sim\b/g, "~"],
+      [/\\infty\b/g, "∞"],
+      [/\\partial\b/g, "∂"],
+      [/\\AA\b/g, "Å"],
+      [/\\circ\b|\\degree\b/g, "°"],
+      [/\\left\b|\\right\b/g, ""],
+      [/\\(?:quad|qquad)\b/g, " "],
+      [/\\[,;:!]/g, ""],
+      [/\\([%&_#{}])/g, "$1"],
+    ];
+    for (const [re, rep] of cmdMap) {
+      s = s.replace(re, rep);
+    }
+
+    // Convert superscripts and subscripts into <sup>/<sub>
+    s = s.replace(/\^\{([^{}]+)\}/g, "<sup>$1</sup>");
+    s = s.replace(/_\{([^{}]+)\}/g, "<sub>$1</sub>");
+    s = s.replace(/\^([0-9+\-†‡*,A-Za-z])/g, "<sup>$1</sup>");
+    s = s.replace(/_([0-9A-Za-z]+)/g, "<sub>$1</sub>");
+
+    // Clean leftover empty braces and redundant spaces
+    s = s.replace(/\{\}/g, "").replace(/[ \t]{2,}/g, " ").trim();
+    return s;
+  }
+
+  /**
+   * Normalize accidental raw LaTeX block/inline formulas ($$...$$, $...$) into crisp Unicode / <sup> / <sub> before DOM tokenization.
    */
   function normalizeInlineSymbols(rawText) {
     let s = String(rawText || "").replace(/[\ue000-\uf8ff\ufffd]/g, "");
-    const latexSymbols = [
-      [/\$\\pm\$/g, "±"],
-      [/\$\\times\$/g, "×"],
-      [/\$\\cdot\$/g, "·"],
-      [/\$\\mu\$/g, "μ"],
-      [/\$\\alpha\$/g, "α"],
-      [/\$\\beta\$/g, "β"],
-      [/\$\\gamma\$/g, "γ"],
-      [/\$\\delta\$/g, "δ"],
-      [/\$\\Delta\$/g, "Δ"],
-      [/\$\\sigma\$/g, "σ"],
-      [/\$\\kappa\$/g, "κ"],
-      [/\$\\lambda\$/g, "λ"],
-      [/\$\\tau\$/g, "τ"],
-      [/\$\\omega\$/g, "ω"],
-      [/\$\\Omega\$/g, "Ω"],
-      [/\$\\dagger\$/g, "†"],
-      [/\$\\ddagger\$/g, "‡"],
-      [/\$\\le\$/g, "≤"],
-      [/\$\\ge\$/g, "≥"],
-      [/\$\\approx\$/g, "≈"],
-      [/\$\\neq\$/g, "≠"],
-      [/\$\\sim\$/g, "~"],
-      [/\$\\AA\$/g, "Å"],
-      [/\$\\circ\$/g, "°"],
-      [/\$\^\{([^}]+)\}\$/g, "<sup>$1</sup>"],
-      [/\$_\{([^}]+)\}\$/g, "<sub>$1</sub>"],
-      [/\$\^([0-9+\-†‡*,]+)\$/g, "<sup>$1</sup>"],
-      [/\$_([0-9A-Za-z]+)\$/g, "<sub>$1</sub>"],
-    ];
-    for (const [re, rep] of latexSymbols) {
-      s = s.replace(re, rep);
-    }
+    // 1. Display math blocks $$...$$ (single or multi-line)
+    s = s.replace(/\$\$([\s\S]+?)\$\$/g, (_, inner) => convertLatexMathExpr(inner));
+    // 2. Bracketed math \[...\] and \(...\)
+    s = s.replace(/\\\[([\s\S]+?)\\\]/g, (_, inner) => convertLatexMathExpr(inner));
+    s = s.replace(/\\\(([\s\S]+?)\\\)/g, (_, inner) => convertLatexMathExpr(inner));
+    // 3. Inline math $...$ (avoid matching currency like "$100 to $200" by requiring LaTeX/math syntax or single token)
+    s = s.replace(/\$([^$\n]{1,300}?)\$/g, (full, inner) => {
+      if (/[\\^_{}]|^[A-Za-z0-9α-ωΑ-Ω+\-*/=<>≤≥±×·~]+$/.test(inner.trim())) {
+        return convertLatexMathExpr(inner);
+      }
+      return full;
+    });
     return s;
   }
 
@@ -95,7 +179,7 @@
     const tokens = [];
     // Order matters: HTML tags & Markdown spans first, then Figure refs, then Literature citations
     const combinedRe =
-      /(<(sup|sub|i|em|b|strong|code)>([\s\S]{1,160}?)<\/\2>)|(\*\*((?:(?!\*\*)[^\n]){1,240}?(?:\*(?=\*\*))?)\*\*)|(`([^`\n]{1,120}?)`)|((?<![A-Za-z0-9*])\*([^*\n]{1,120}?)\*(?![A-Za-z0-9*]))|(\b(?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?(?:Figures?|Figs?\.?)\s*[S]?\d+[A-Za-z]?(?:\s*[-–—,]\s*[A-Za-z0-9]+)*|(?:延伸数据图|补充图|附图|图)\s*[S]?\d+[A-Za-z]?)|(\[\s*\d+(?:\s*[-–—,;\s]+\d+)*\s*\]|[（(][^（）()]{2,90}?(?:et\s+al\.?|等人|\b(?:19|20)\d{2}[a-z]?)[^（）()]{0,60}?[）)])/gi;
+      /(<(sup|sub|i|em|b|strong|code)>([\s\S]{1,160}?)<\/\2>)|(\*\*((?:(?!\*\*)[^\n]){1,240}?(?:\*(?=\*\*))?)\*\*)|(`([^`\n]{1,120}?)`)|((?<![A-Za-z0-9*])\*([^*\n]{1,120}?)\*(?![A-Za-z0-9*]))|(\b(?:(?:Extended\s+Data|Ext\.?\s*Data|Supplementary|Supplemental|Suppl\.?)\s+)?(?:Figures?|Figs?\.?)\s*S?\d+[A-Za-z]?(?:(?:\s*[-–—,~]\s*|\s*,\s*(?:and|&)\s+|\s+(?:and|&|和|与)\s+)(?:S?\d+[A-Za-z]|[A-Za-z]))*\b|(?:延伸数据图|补充图|附图|图)\s*S?\d+[A-Za-z]?(?:(?:\s*[-–—,~、]\s*|\s*(?:和|与)\s*)(?:S?\d+[A-Za-z]|[A-Za-z]))*)|(\[\s*\d+(?:\s*[-–—,;\s]+\d+)*\s*\]|[（(][^（）()]{2,90}?(?:et\s+al\.?|等人|\b(?:19|20)\d{2}[a-z]?)[^（）()]{0,60}?[）)])/gi;
 
     let lastIdx = 0;
     let m;
@@ -178,7 +262,8 @@
    * bold, italic gene names, inline code, sup/sub, Figure refs) into clean XSS-safe XHTML DOM nodes.
    */
   function renderRichMarkdownInto(doc, container, rawText) {
-    const lines = String(rawText || "").replace(/\r\n/g, "\n").split("\n");
+    const normalized = normalizeInlineSymbols(String(rawText || "").replace(/\r\n/g, "\n"));
+    const lines = normalized.split("\n");
     let currentList = null;
     let currentListType = null;
 
@@ -565,6 +650,37 @@
         "刷新译文排版(免AI)"
       );
       btnRow.appendChild(rerenderBtn);
+
+      const recropBtn = el(
+        doc,
+        "button",
+        {
+          type: "button",
+          className: "ag-btn",
+          title: "仅用最新裁剪引擎重新提取原 PDF 高清插图并自动纠正图表分栏排版，完全不消耗 AI 额度（约 2 秒）",
+          onClick: async () => {
+            recropBtn.disabled = true;
+            statusBar.style.display = "block";
+            statusBar.textContent = "正在仅重新裁剪原 PDF 高清插图并重建图表排版（免 AI）...";
+            try {
+              const res = await NS.Translator.recropFiguresOnly(parentItem, {
+                pdfAttachmentKey: uiState.selectedPdfKey,
+              });
+              statusBar.textContent = `✓ 已重新裁剪并回填 ${res.figureCount || 0} 张高清插图（免 AI）！`;
+              if (res && res.attachment && Zotero.Reader && Zotero.Reader.open) {
+                Zotero.Reader.open(res.attachment.id);
+              }
+              await renderCurrentView();
+            } catch (err) {
+              statusBar.textContent = "重裁插图失败：" + (err && err.message ? err.message : String(err));
+            } finally {
+              recropBtn.disabled = false;
+            }
+          },
+        },
+        "仅重裁插图(免AI)"
+      );
+      btnRow.appendChild(recropBtn);
     }
     controls.appendChild(btnRow);
 
