@@ -39,6 +39,7 @@
     lastLookupHit: null,
     pendingExtraction: null, // pre-translation extracted preview for user verification
     scrollToPage: null,
+    scrollQAToLatest: false,
     translating: false,
     extracting: false,
     asking: false,
@@ -258,8 +259,72 @@
   }
 
   /**
-   * Render multi-line Markdown / academic AI answers (headings, bullet/numbered lists, paragraphs,
-   * bold, italic gene names, inline code, sup/sub, Figure refs) into clean XSS-safe XHTML DOM nodes.
+   * Parse a GFM Markdown table starting at `startIdx` in `lines`.
+   * Returns `{ headers, alignments, rows, nextIdx }` or `null` if not a valid table.
+   */
+  function parseMarkdownTableBlock(lines, startIdx) {
+    if (!Array.isArray(lines) || startIdx + 1 >= lines.length) return null;
+    const headerLine = String(lines[startIdx] || "").trim();
+    const delimLine = String(lines[startIdx + 1] || "").trim();
+    if (!headerLine.includes("|") || !delimLine.includes("|")) return null;
+
+    const splitCells = (line) => {
+      let s = line.trim();
+      if (s.startsWith("|")) s = s.slice(1);
+      if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+      const cells = [];
+      let cur = "";
+      for (let i = 0; i < s.length; i++) {
+        if (s[i] === "\\" && s[i + 1] === "|") {
+          cur += "|";
+          i++;
+        } else if (s[i] === "|") {
+          cells.push(cur.trim());
+          cur = "";
+        } else {
+          cur += s[i];
+        }
+      }
+      cells.push(cur.trim());
+      return cells;
+    };
+
+    const delimCells = splitCells(delimLine);
+    if (delimCells.length < 2) return null;
+    if (!delimCells.every((c) => /^:?-{2,}:?$/.test(c))) return null;
+
+    const headers = splitCells(headerLine);
+    if (headers.length < 2) return null;
+
+    const colCount = Math.max(headers.length, delimCells.length);
+    const alignments = Array.from({ length: colCount }, (_, ci) => {
+      const d = delimCells[ci] || "---";
+      if (d.startsWith(":") && d.endsWith(":")) return "center";
+      if (d.endsWith(":")) return "right";
+      return "left";
+    });
+
+    const rows = [];
+    let idx = startIdx + 2;
+    while (idx < lines.length) {
+      const rowLine = String(lines[idx] || "").trim();
+      if (!rowLine || !rowLine.includes("|")) break;
+      if (/^[-*_]{3,}$/.test(rowLine)) break;
+      const cells = splitCells(rowLine);
+      if (cells.length === 1 && !cells[0]) break;
+      while (cells.length < colCount) cells.push("");
+      rows.push(cells.slice(0, colCount));
+      idx++;
+    }
+
+    while (headers.length < colCount) headers.push("");
+    return { headers: headers.slice(0, colCount), alignments, rows, nextIdx: idx };
+  }
+
+  /**
+   * Render multi-line Markdown / academic AI answers (headings, GFM tables, horizontal rules,
+   * bullet/numbered lists, paragraphs, bold, italic gene names, inline code, sup/sub, Figure refs)
+   * into clean XSS-safe XHTML DOM nodes.
    */
   function renderRichMarkdownInto(doc, container, rawText) {
     const normalized = normalizeInlineSymbols(String(rawText || "").replace(/\r\n/g, "\n"));
@@ -275,12 +340,55 @@
       }
     };
 
-    for (const rawLine of lines) {
-      const trimmed = rawLine.trim();
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
       if (!trimmed) {
         flushList();
         continue;
       }
+
+      // GFM Markdown table block (scrollable native HTML <table> so multi-column tables stay crisp in narrow sidebar)
+      const tbl = parseMarkdownTableBlock(lines, i);
+      if (tbl) {
+        flushList();
+        const wrap = el(doc, "div", { className: "ag-md-table-wrap" });
+        const table = el(doc, "table", { className: "ag-md-table" });
+        const thead = el(doc, "thead", {});
+        const headTr = el(doc, "tr", {});
+        tbl.headers.forEach((hText, ci) => {
+          const th = el(doc, "th", { style: `text-align:${tbl.alignments[ci] || "left"};` });
+          appendFormattedProse(doc, th, hText);
+          headTr.appendChild(th);
+        });
+        thead.appendChild(headTr);
+        table.appendChild(thead);
+
+        if (tbl.rows.length > 0) {
+          const tbody = el(doc, "tbody", {});
+          for (const row of tbl.rows) {
+            const tr = el(doc, "tr", {});
+            row.forEach((cellText, ci) => {
+              const td = el(doc, "td", { style: `text-align:${tbl.alignments[ci] || "left"};` });
+              appendFormattedProse(doc, td, cellText);
+              tr.appendChild(td);
+            });
+            tbody.appendChild(tr);
+          }
+          table.appendChild(tbody);
+        }
+        wrap.appendChild(table);
+        container.appendChild(wrap);
+        i = tbl.nextIdx - 1;
+        continue;
+      }
+
+      // Standalone horizontal divider (--- / ***)
+      if (/^[-*_]{3,}$/.test(trimmed)) {
+        flushList();
+        container.appendChild(el(doc, "hr", { className: "ag-md-hr" }));
+        continue;
+      }
+
       const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
       if (headingMatch) {
         flushList();
@@ -453,11 +561,52 @@
       if (paneInfo._renderSeq !== seq || !body.isConnected) return;
 
       let container = body.querySelector ? body.querySelector(".ag-root") : null;
+      const prevChatList = container && container.querySelector ? container.querySelector(".ag-chat-list") : null;
+      const prevTransList = container && container.querySelector ? container.querySelector(".ag-trans-list") : null;
+      const prevChatScrollTop = prevChatList ? prevChatList.scrollTop : 0;
+      const prevTransScrollTop = prevTransList ? prevTransList.scrollTop : 0;
+
       if (!container) {
         container = el(doc, "div", { className: "ag-root" });
         body.appendChild(container);
       }
       container.replaceChildren(frag);
+
+      // Restore scroll position or smoothly land directly on the newly received Q&A reply (never jump to top!)
+      if (uiState.activeTab === "qa") {
+        const newChatList = container.querySelector ? container.querySelector(".ag-chat-list") : null;
+        if (newChatList) {
+          const applyQAScroll = () => {
+            if (!newChatList.isConnected) return;
+            if (uiState.scrollQAToLatest) {
+              const cards = newChatList.querySelectorAll(".ag-qa-card");
+              const lastCard = cards.length > 0 ? cards[cards.length - 1] : null;
+              if (lastCard) {
+                // Land right at the top of the latest reply card so user reads the new answer immediately
+                newChatList.scrollTop = Math.max(0, lastCard.offsetTop - newChatList.offsetTop - 4);
+                try {
+                  if (typeof lastCard.scrollIntoView === "function") {
+                    lastCard.scrollIntoView({ block: "nearest", inline: "nearest" });
+                  }
+                } catch (_scErr) {
+                  // ignore
+                }
+              } else {
+                newChatList.scrollTop = newChatList.scrollHeight;
+              }
+            } else if (prevChatScrollTop > 0) {
+              newChatList.scrollTop = prevChatScrollTop;
+            }
+          };
+          applyQAScroll();
+          if (typeof setTimeout === "function") {
+            setTimeout(applyQAScroll, 35);
+          }
+        }
+      } else if (uiState.activeTab === "translation" && prevTransScrollTop > 0) {
+        const newTransList = container.querySelector ? container.querySelector(".ag-trans-list") : null;
+        if (newTransList) newTransList.scrollTop = prevTransScrollTop;
+      }
     } catch (err) {
       if (typeof Zotero !== "undefined" && Zotero.logError) Zotero.logError(err);
       try {
@@ -476,8 +625,18 @@
 
   async function renderCurrentView() {
     pruneDisconnectedPanes();
+    const shouldClearQAScroll = uiState.scrollQAToLatest;
     for (const paneInfo of mountedPanes.values()) {
       await renderIntoPane(paneInfo);
+    }
+    if (shouldClearQAScroll) {
+      if (typeof setTimeout === "function") {
+        setTimeout(() => {
+          uiState.scrollQAToLatest = false;
+        }, 120);
+      } else {
+        uiState.scrollQAToLatest = false;
+      }
     }
   }
 
@@ -1510,6 +1669,7 @@
             uiState.pendingQuote = "";
             uiState.pendingPage = null;
             uiState.pendingImages = [];
+            uiState.scrollQAToLatest = true;
             await renderCurrentView();
           } catch (err) {
             qaStatus.textContent = "提问失败：" + (err && err.message ? err.message : String(err));
@@ -1994,6 +2154,8 @@
     openTabForItem,
     openAndFocusSidebar,
     tokenizeSidebarProse,
+    parseMarkdownTableBlock,
+    renderRichMarkdownInto,
     isReferenceParagraph,
     buildQAConversationContext,
   };

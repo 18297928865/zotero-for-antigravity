@@ -160,6 +160,20 @@ test("sidebar-ui tokenizeSidebarProse separates Figure refs, Literature citation
   assert.ok(richTokens.some((t) => t.type === "sup" && t.value === "mt"));
   assert.ok(richTokens.some((t) => t.type === "em" && t.value === "MFN2"));
   assert.ok(!richTokens.some((t) => t.type === "text" && /<sup>|<i>|\*\*|`/i.test(t.value)));
+
+  // Verify raw display/inline LaTeX ($$...$$, \text{}, \longrightarrow, \alpha, _S) renders cleanly without garble
+  const latexTokens = agSidebar.SidebarUI.tokenizeSidebarProse(
+    "$$\\text{线粒体应激 (寡霉素)} \\longrightarrow \\text{OMA1 切割 DELE1} \\longrightarrow \\text{DELE1}_S \\text{ 激活 HRI} \\longrightarrow \\text{eIF2}\\alpha\\text{ 磷酸化 (p-eIF2}\\alpha\\text{)} \\longrightarrow \\text{ATF4 翻译}$$"
+  );
+  const joined = latexTokens.map((t) => (t.type === "sub" ? `_${t.value}` : t.value)).join("");
+  assert.ok(joined.includes("线粒体应激 (寡霉素) → OMA1 切割 DELE1 → DELE1_S 激活 HRI → eIF2α 磷酸化 (p-eIF2α) → ATF4 翻译"), `Got: ${joined}`);
+  assert.ok(latexTokens.some((t) => t.type === "sub" && t.value === "S"));
+  assert.ok(!joined.includes("\\text") && !joined.includes("\\longrightarrow") && !joined.includes("$$"));
+
+  // Verify sidebar.css explicitly enables text selection for copying
+  const css = fs.readFileSync(path.join(ROOT, "chrome/content/sidebar.css"), "utf8");
+  assert.ok(/user-select:\s*text/.test(css));
+  assert.ok(/-moz-user-select:\s*text/.test(css));
 });
 
 test("MemoryManager and Translator keep Main PDF and Extended Data PDF caches and attachments completely independent", () => {
@@ -423,4 +437,55 @@ test("preferences.xhtml is a valid Zotero XUL fragment (no <?xml?> prolog) and P
 
   const agPrefs = loadModules(["chrome/content/preferences.js"]);
   assert.equal(typeof agPrefs.PrefsUI.init, "function");
+});
+
+test("SidebarUI.parseMarkdownTableBlock parses exact GFM table (with bold/italic/code/HR) cleanly", () => {
+  const agSidebar = loadModules(["chrome/content/modules/sidebar-ui.js"]);
+  const lines = [
+    "| 基因 | 染色体定位（人类基因组） | 基因结构 | 所处的局部基因组环境 |",
+    "| :--- | :---: | :--- | ---: |",
+    "| ***MAB21L2***（不受 HUSH 抑制） | **4 号染色体长臂** `4q31.3` | 单外显子 | 嵌套在宿主基因 *LRBA* 内含子 |",
+    "| ***MAB21L1***（受 HUSH 抑制） | **13 号染色体长臂** `13q13.3` | 单外显子 | 嵌套在宿主基因 *NBEA* 内含子 |",
+    "---",
+  ];
+  const tbl = agSidebar.SidebarUI.parseMarkdownTableBlock(lines, 0);
+  assert.ok(tbl);
+  assert.equal(tbl.headers.length, 4);
+  assert.equal(tbl.headers[0], "基因");
+  assert.deepEqual(Array.from(tbl.alignments), ["left", "center", "left", "right"]);
+  assert.equal(tbl.rows.length, 2);
+  assert.ok(tbl.rows[0][0].includes("MAB21L2"));
+  assert.ok(tbl.rows[1][1].includes("13q13.3"));
+  assert.equal(tbl.nextIdx, 4, "Table parser must stop cleanly before --- horizontal rule");
+
+  // Also verify renderRichMarkdownInto builds real <table> + <hr> DOM nodes with zero raw pipes
+  const created = [];
+  const makeNode = (tag) => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      children: [],
+      style: {},
+      attrs: {},
+      textContent: "",
+      setAttribute(k, v) {
+        this.attrs[k] = v;
+      },
+      appendChild(c) {
+        this.children.push(c);
+        return c;
+      },
+    };
+    created.push(node);
+    return node;
+  };
+  const mockDoc = {
+    createElementNS: (_ns, tag) => makeNode(tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: t }),
+  };
+  const root = makeNode("div");
+  agSidebar.SidebarUI.renderRichMarkdownInto(mockDoc, root, lines.join("\n"));
+  assert.ok(created.some((n) => n.tagName === "TABLE" && n.className === "ag-md-table"));
+  assert.ok(created.some((n) => n.tagName === "THEAD"));
+  assert.ok(created.some((n) => n.tagName === "TBODY"));
+  assert.ok(created.some((n) => n.tagName === "HR" && n.className === "ag-md-hr"));
 });

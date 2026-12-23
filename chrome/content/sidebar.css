@@ -9,6 +9,23 @@
   line-height: 1.55;
   color: inherit;
   padding: 4px 2px;
+  user-select: text;
+  -moz-user-select: text;
+  -webkit-user-select: text;
+}
+
+.ag-root * {
+  user-select: text;
+  -moz-user-select: text;
+}
+
+.ag-root button,
+.ag-root select,
+.ag-tab-btn,
+.ag-btn,
+.ag-link-btn {
+  user-select: none;
+  -moz-user-select: none;
 }
 
 .ag-top-bar {
@@ -581,4 +598,59 @@
 
 .ag-pre-wrap {
   white-space: pre-wrap;
+}
+
+.ag-md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 6px 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(128, 128, 128, 0.28);
+  background: rgba(128, 128, 128, 0.02);
+}
+
+.ag-md-table {
+  border-collapse: collapse;
+  width: max-content;
+  min-width: 100%;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.ag-md-table th,
+.ag-md-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.2);
+  border-right: 1px solid rgba(128, 128, 128, 0.16);
+  vertical-align: top;
+  min-width: 72px;
+  max-width: 220px;
+  word-break: break-word;
+}
+
+.ag-md-table th:last-child,
+.ag-md-table td:last-child {
+  border-right: none;
+}
+
+.ag-md-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.ag-md-table thead th {
+  background: rgba(37, 99, 235, 0.09);
+  font-weight: 600;
+  color: inherit;
+  border-bottom: 1.5px solid rgba(37, 99, 235, 0.3);
+}
+
+.ag-md-table tbody tr:nth-child(even) {
+  background: rgba(128, 128, 128, 0.045);
+}
+
+.ag-md-hr {
+  border: none;
+  border-top: 1px solid rgba(128, 128, 128, 0.28);
+  margin: 8px 0;
 }
