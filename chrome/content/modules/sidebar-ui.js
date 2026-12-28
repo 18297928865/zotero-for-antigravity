@@ -488,6 +488,82 @@
     }
   }
 
+  /**
+   * Compute the true visible sidebar width by finding the narrowest enclosing
+   * ancestor viewport (ignoring stretched inner XUL boxes and outer whole-window containers).
+   */
+  function computeClampedSidebarWidth(ancestorWidths, paddingPx = 18) {
+    let minW = Infinity;
+    for (const raw of ancestorWidths || []) {
+      const w = Math.floor(Number(raw) || 0);
+      if (w >= 180 && w < minW) {
+        minW = w;
+      }
+    }
+    if (!Number.isFinite(minW)) return 0;
+    return Math.max(160, minW - paddingPx);
+  }
+
+  function bindResponsiveWidthClamp(body, container) {
+    if (!body || !container) return;
+    const collectAncestors = () => {
+      const nodes = [];
+      let cur = body;
+      for (let i = 0; i < 8 && cur; i++) {
+        nodes.push(cur);
+        cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+      }
+      return nodes;
+    };
+
+    const applyWidth = () => {
+      if (!container.isConnected) return;
+      const ancestors = collectAncestors();
+      const widths = ancestors.map((n) => (n && typeof n.clientWidth === "number" ? n.clientWidth : 0));
+      const target = computeClampedSidebarWidth(widths, 18);
+      if (target > 0) {
+        container.style.width = target + "px";
+        container.style.maxWidth = target + "px";
+      }
+    };
+
+    applyWidth();
+    const win = body.ownerDocument && body.ownerDocument.defaultView;
+    const RO = (win && win.ResizeObserver) || (typeof ResizeObserver !== "undefined" ? ResizeObserver : null);
+    if (RO && !body._agResizeObserver) {
+      try {
+        const ro = new RO(() => applyWidth());
+        const ancestors = collectAncestors();
+        for (const n of ancestors) {
+          if (n && n !== container) {
+            try {
+              ro.observe(n);
+            } catch (_e) {
+              // ignore unobservable shadow/root nodes
+            }
+          }
+        }
+        body._agResizeObserver = ro;
+      } catch (_e) {
+        // ignore
+      }
+    }
+    if (typeof setTimeout === "function") {
+      setTimeout(applyWidth, 50);
+    }
+  }
+
+  function disconnectWidthClamp(body) {
+    if (body && body._agResizeObserver) {
+      try {
+        body._agResizeObserver.disconnect();
+      } catch (_e) {
+        // ignore
+      }
+      body._agResizeObserver = null;
+    }
+  }
+
   async function renderIntoPane(paneInfo) {
     const { body, doc } = paneInfo;
     if (!body || !doc || !body.isConnected) return;
@@ -579,6 +655,7 @@
         body.appendChild(container);
       }
       container.replaceChildren(frag);
+      bindResponsiveWidthClamp(body, container);
 
       // Restore scroll position or smoothly land directly on the newly received Q&A reply (never jump to top!)
       if (uiState.activeTab === "qa") {
@@ -1686,7 +1763,8 @@
       const figSel = el(doc, "select", { className: "ag-select ag-select-sm" });
       figSel.appendChild(el(doc, "option", { value: "" }, "+ 选择论文插图提问"));
       for (const f of alignment.figures) {
-        figSel.appendChild(el(doc, "option", { value: f.imagePath }, `${f.label} (p.${f.page})`));
+        const lbl = `${f.label} (p.${f.page})`;
+        figSel.appendChild(el(doc, "option", { value: f.imagePath }, lbl.length > 44 ? lbl.slice(0, 42) + "…" : lbl));
       }
       figSel.addEventListener("change", () => {
         if (figSel.value && !uiState.pendingImages.includes(figSel.value)) {
@@ -2005,7 +2083,8 @@
       const figSel = el(doc, "select", { className: "ag-select" });
       figSel.appendChild(el(doc, "option", { value: "" }, "或从已提取的论文插图中选择..."));
       for (const f of alignment.figures) {
-        figSel.appendChild(el(doc, "option", { value: f.imagePath }, `${f.label} (p.${f.page})`));
+        const lbl = `${f.label} (p.${f.page})`;
+        figSel.appendChild(el(doc, "option", { value: f.imagePath }, lbl.length > 44 ? lbl.slice(0, 42) + "…" : lbl));
       }
       figSel.addEventListener("change", () => {
         if (figSel.value) {
@@ -2304,6 +2383,7 @@
       },
       onDestroy: ({ body }) => {
         if (body) {
+          disconnectWidthClamp(body);
           mountedPanes.delete(body);
           try {
             body.replaceChildren();
@@ -2326,6 +2406,7 @@
     _registeredPaneId = null;
     for (const [bodyEl] of mountedPanes.entries()) {
       try {
+        disconnectWidthClamp(bodyEl);
         if (bodyEl && bodyEl.replaceChildren) bodyEl.replaceChildren();
       } catch (_e) {
         // ignore
@@ -2350,5 +2431,6 @@
     isReferenceParagraph,
     buildQAConversationContext,
     filterQAHistory,
+    computeClampedSidebarWidth,
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

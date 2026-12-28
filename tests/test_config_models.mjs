@@ -539,10 +539,18 @@ test("SidebarUI.filterQAHistory supports case-insensitive multi-keyword AND sear
   assert.equal(rNone.length, 0);
 });
 
-test("sidebar.css prevents Gecko flexbox horizontal overflow (no width:max-content, enforces min-width:0 & overflow-x:hidden)", () => {
+test("sidebar.css prevents Gecko flexbox horizontal overflow (no width:max-content, no title nowrap, enforces min-width:0 & ResizeObserver clamp)", () => {
   const css = fs.readFileSync(path.join(ROOT, "chrome/content/sidebar.css"), "utf8");
   assert.ok(!css.includes("width: max-content"), "width: max-content on .ag-md-table expands Gecko flex sidebar past pane width");
+  assert.ok(!/\.ag-paper-title\s*\{[^}]*white-space:\s*nowrap/s.test(css), ".ag-paper-title must wrap instead of nowrap");
+  assert.ok(!/\.ag-model-pill\s*\{[^}]*white-space:\s*nowrap/s.test(css), ".ag-model-pill must wrap instead of nowrap");
   assert.ok(/\.ag-root\s*\{[^}]*min-width:\s*0;[^}]*overflow-x:\s*hidden;/s.test(css));
   assert.ok(/\.ag-qa-card\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s.test(css));
   assert.ok(/\.ag-chat-list\s*\{[^}]*min-width:\s*0;[^}]*overflow-x:\s*hidden;/s.test(css));
+
+  const agSidebar = loadModules(["chrome/content/modules/sidebar-ui.js"]);
+  // Stretched inner XUL boxes (680px) + outer app window (1440px) vs true visible sidebar viewport (340px)
+  assert.equal(agSidebar.SidebarUI.computeClampedSidebarWidth([680, 680, 340, 1440, 1920], 18), 322);
+  assert.equal(agSidebar.SidebarUI.computeClampedSidebarWidth([0, 40, 500, 1280], 18), 482);
+  assert.equal(agSidebar.SidebarUI.computeClampedSidebarWidth([0, 0], 18), 0);
 });
