@@ -567,6 +567,13 @@
       const prevChatScrollTop = prevChatList ? prevChatList.scrollTop : 0;
       const prevTransScrollTop = prevTransList ? prevTransList.scrollTop : 0;
 
+      if (body && body.style) {
+        body.style.width = "100%";
+        body.style.minWidth = "0";
+        body.style.maxWidth = "100%";
+        body.style.boxSizing = "border-box";
+        body.style.overflowX = "hidden";
+      }
       if (!container) {
         container = el(doc, "div", { className: "ag-root" });
         body.appendChild(container);

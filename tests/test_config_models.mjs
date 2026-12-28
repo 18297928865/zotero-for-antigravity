@@ -538,3 +538,11 @@ test("SidebarUI.filterQAHistory supports case-insensitive multi-keyword AND sear
   const rNone = agSidebar.SidebarUI.filterQAHistory(history, "MAB21L2 DELE1");
   assert.equal(rNone.length, 0);
 });
+
+test("sidebar.css prevents Gecko flexbox horizontal overflow (no width:max-content, enforces min-width:0 & overflow-x:hidden)", () => {
+  const css = fs.readFileSync(path.join(ROOT, "chrome/content/sidebar.css"), "utf8");
+  assert.ok(!css.includes("width: max-content"), "width: max-content on .ag-md-table expands Gecko flex sidebar past pane width");
+  assert.ok(/\.ag-root\s*\{[^}]*min-width:\s*0;[^}]*overflow-x:\s*hidden;/s.test(css));
+  assert.ok(/\.ag-qa-card\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s.test(css));
+  assert.ok(/\.ag-chat-list\s*\{[^}]*min-width:\s*0;[^}]*overflow-x:\s*hidden;/s.test(css));
+});
