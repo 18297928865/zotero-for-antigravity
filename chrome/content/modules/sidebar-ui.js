@@ -21,6 +21,7 @@
 
   const PANE_ID = "zotero-antigravity-sidebar";
   const XHTML_NS = "http://www.w3.org/1999/xhtml";
+  const CSS_VERSION = "3.1.6";
   let _registeredPaneId = null;
 
   // Track all live mounted section instances (Library pane + each open PDF Reader context pane!)
@@ -446,25 +447,38 @@
     return node;
   }
 
+  function getSidebarCssHref() {
+    const base = NS.chromeURI || (NS.rootURI || "") + "chrome/content/";
+    return `${base}sidebar.css?v=${encodeURIComponent(NS.version || CSS_VERSION)}`;
+  }
+
   function injectStyles(doc, body) {
     if (!doc) return;
-    const href = (NS.chromeURI || (NS.rootURI || "") + "chrome/content/") + "sidebar.css";
-    if (!doc.getElementById("ag-sidebar-style")) {
+    const href = getSidebarCssHref();
+    const existing = doc.getElementById("ag-sidebar-style");
+    if (!existing) {
       const link = doc.createElementNS ? doc.createElementNS(XHTML_NS, "link") : doc.createElement("link");
       link.id = "ag-sidebar-style";
       link.setAttribute("rel", "stylesheet");
       link.setAttribute("href", href);
       (doc.head || doc.documentElement).appendChild(link);
+    } else if (existing.getAttribute("href") !== href) {
+      existing.setAttribute("href", href);
     }
     // Also inject inside shadow root if Zotero mounts `body` inside a shadow root
     if (body && body.getRootNode) {
       const rootNode = body.getRootNode();
-      if (rootNode && rootNode !== doc && rootNode.querySelector && !rootNode.querySelector("#ag-sidebar-style-shadow")) {
-        const slink = doc.createElementNS ? doc.createElementNS(XHTML_NS, "link") : doc.createElement("link");
-        slink.id = "ag-sidebar-style-shadow";
-        slink.setAttribute("rel", "stylesheet");
-        slink.setAttribute("href", href);
-        rootNode.appendChild(slink);
+      if (rootNode && rootNode !== doc && rootNode.querySelector) {
+        const sExisting = rootNode.querySelector("#ag-sidebar-style-shadow");
+        if (!sExisting) {
+          const slink = doc.createElementNS ? doc.createElementNS(XHTML_NS, "link") : doc.createElement("link");
+          slink.id = "ag-sidebar-style-shadow";
+          slink.setAttribute("rel", "stylesheet");
+          slink.setAttribute("href", href);
+          rootNode.appendChild(slink);
+        } else if (sExisting.getAttribute("href") !== href) {
+          sExisting.setAttribute("href", href);
+        }
       }
     }
   }
@@ -2328,11 +2342,12 @@
     unregisterSection();
 
     const chromeBase = NS.chromeURI || (NS.rootURI || "") + "chrome/content/";
+    const cssHref = getSidebarCssHref();
     const iconUri = chromeBase + "icons/antigravity.svg";
     _registeredPaneId = Zotero.ItemPaneManager.registerSection({
       paneID: PANE_ID,
       pluginID,
-      bodyXHTML: `<linkset><html:link rel="stylesheet" href="${chromeBase}sidebar.css"></html:link><html:link rel="localization" href="zotero-antigravity-v2.ftl"></html:link></linkset>`,
+      bodyXHTML: `<linkset><html:link rel="stylesheet" href="${cssHref}"></html:link><html:link rel="localization" href="zotero-antigravity-v2.ftl"></html:link></linkset>`,
       header: {
         l10nID: "zotero-antigravity-section-header",
         icon: iconUri,

@@ -293,9 +293,7 @@
 
 .ag-trans-list,
 .ag-chat-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: block;
   width: 100%;
   min-width: 0;
   max-width: 100%;
@@ -306,17 +304,23 @@
 }
 
 .ag-trans-item {
-  flex: 0 0 auto;
+  display: block;
   width: 100%;
   min-width: 0;
   max-width: 100%;
+  margin-bottom: 8px;
   padding: 7px 8px;
   border-radius: 6px;
   border: 1px solid rgba(128, 128, 128, 0.18);
   background: rgba(128, 128, 128, 0.03);
+  overflow: visible;
   overflow-wrap: anywhere;
   word-break: break-word;
   transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.ag-trans-item:last-child {
+  margin-bottom: 0;
 }
 
 .ag-trans-item:hover {
@@ -474,18 +478,19 @@
 }
 
 .ag-qa-card {
-  flex: 0 0 auto;
+  display: block;
   width: 100%;
   min-width: 0;
   max-width: 100%;
+  margin-bottom: 8px;
   padding: 8px;
   border-radius: 8px;
   border: 1px solid rgba(128, 128, 128, 0.24);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  overflow-x: hidden;
-  overflow-y: visible;
+  overflow: visible;
+}
+
+.ag-qa-card:last-child {
+  margin-bottom: 0;
 }
 
 .ag-qa-head {
@@ -496,6 +501,7 @@
   gap: 6px;
   min-width: 0;
   max-width: 100%;
+  margin-bottom: 5px;
   font-size: 11px;
 }
 
@@ -509,6 +515,7 @@
 .ag-qa-quote {
   min-width: 0;
   max-width: 100%;
+  margin-bottom: 5px;
   overflow-wrap: anywhere;
   word-break: break-word;
   font-size: 11.5px;
@@ -522,6 +529,7 @@
   font-weight: 600;
   min-width: 0;
   max-width: 100%;
+  margin-bottom: 5px;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
