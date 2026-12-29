@@ -545,7 +545,8 @@ test("sidebar.css prevents Gecko flexbox horizontal overflow (no width:max-conte
   assert.ok(!/\.ag-paper-title\s*\{[^}]*white-space:\s*nowrap/s.test(css), ".ag-paper-title must wrap instead of nowrap");
   assert.ok(!/\.ag-model-pill\s*\{[^}]*white-space:\s*nowrap/s.test(css), ".ag-model-pill must wrap instead of nowrap");
   assert.ok(/\.ag-root\s*\{[^}]*min-width:\s*0;[^}]*overflow-x:\s*hidden;/s.test(css));
-  assert.ok(/\.ag-qa-card\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s.test(css));
+  assert.ok(/\.ag-qa-card\s*\{[^}]*flex:\s*0 0 auto;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s.test(css));
+  assert.ok(!/\.ag-qa-card\s*\{[^}]*\boverflow:\s*hidden;/s.test(css), ".ag-qa-card must not use overflow:hidden which lets flex-column shrink cards vertically");
   assert.ok(/\.ag-chat-list\s*\{[^}]*min-width:\s*0;[^}]*overflow-x:\s*hidden;/s.test(css));
 
   const agSidebar = loadModules(["chrome/content/modules/sidebar-ui.js"]);

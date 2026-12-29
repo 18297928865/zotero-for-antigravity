@@ -306,6 +306,7 @@
 }
 
 .ag-trans-item {
+  flex: 0 0 auto;
   width: 100%;
   min-width: 0;
   max-width: 100%;
@@ -450,6 +451,7 @@
 }
 
 .ag-fig-card {
+  flex: 0 0 auto;
   padding: 8px;
   border-radius: 8px;
   border: 1px solid rgba(128, 128, 128, 0.25);
@@ -472,6 +474,7 @@
 }
 
 .ag-qa-card {
+  flex: 0 0 auto;
   width: 100%;
   min-width: 0;
   max-width: 100%;
@@ -481,7 +484,8 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: visible;
 }
 
 .ag-qa-head {
