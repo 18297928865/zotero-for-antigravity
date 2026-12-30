@@ -554,9 +554,9 @@ PURE_NOISE_RE = re.compile(
 )
 
 # Complete figure caption regex: captures Extended Data Fig./Figure N, Supplementary Fig./Figure N, Figure/Fig. N
-# Deliberately excludes "Table N"
+# Deliberately excludes "Table N" and subpanel references like "Fig. 8g);" wrapped across columns
 FIGURE_CAPTION_RE = re.compile(
-    r"^\s*((?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?(?:Figure|Fig\.?)\s+[S]?\d+[A-Za-z]?)\s*[\.:\|\-\u2013\u2014]?\s*(.*)",
+    r"^\s*((?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?(?:Figure|Fig\.?)\s+[S]?\d+)\b\s*([\.:\|\-\u2013\u2014]?)\s*(.*)",
     re.I | re.S,
 )
 
@@ -598,24 +598,26 @@ def _is_figure_caption_block(text: str, is_bold: bool = False) -> tuple[bool, st
     if not fig_match:
         return (False, None)
     candidate_label = re.sub(r"\s+", " ", fig_match.group(1)).strip()
-    rest = fig_match.group(2).strip()
-    has_punct_sep = bool(
-        re.match(
-            r"^\s*(?:Extended\s+Data\s+|Supplementary\s+|Supplemental\s+)?(?:Figure|Fig\.?)\s+[S]?\d+\s*[\.:\|\-\u2013\u2014]",
-            text,
-            re.I,
-        )
-    )
+    sep_char = (fig_match.group(2) or "").strip()
+    rest = (fig_match.group(3) or "").strip()
+    # Reject body-text inline/column-wrap references like "Fig. 8g); ...", "Fig. 2a, b ...", "Fig. 3–5 ..."
+    if re.match(r"^[)\]};,]", rest):
+        return (False, None)
+    if sep_char in ("-", "\u2013", "\u2014") and re.match(r"^(?:[S]?\d+|[a-z]\b)", rest):
+        return (False, None)
+    has_punct_sep = bool(sep_char)
     if (
         has_punct_sep
         or (is_bold and len(rest) > 15)
         or (
             len(rest) > 25
             and not re.match(
-                r"^(?:shows|illustrates|demonstrates|depicts|presents|summarizes|compares|displays|reveals)\b",
+                r"^(?:shows|illustrates|demonstrates|depicts|presents|summarizes|compares|displays|reveals|"
+                r"is|are|was|were|has|have|can|may|and|or|in|of|to|for|with|also|further)\b",
                 rest,
                 re.I,
             )
+            and bool(re.match(r"^[A-Z]", rest))
         )
     ):
         return (True, candidate_label)

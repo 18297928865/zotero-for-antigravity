@@ -21,7 +21,7 @@
 
   const PANE_ID = "zotero-antigravity-sidebar";
   const XHTML_NS = "http://www.w3.org/1999/xhtml";
-  const CSS_VERSION = "3.1.6";
+  const CSS_VERSION = "3.1.7";
   let _registeredPaneId = null;
 
   // Track all live mounted section instances (Library pane + each open PDF Reader context pane!)

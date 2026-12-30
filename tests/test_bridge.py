@@ -878,6 +878,26 @@ class TestAntigravityBridge(unittest.TestCase):
                 self.assertEqual(Path(recovered), bin_dir / "agy.exe")
                 self.assertTrue((bin_dir / "agy.exe").is_file())
 
+    def test_caption_detector_rejects_body_subpanel_column_wrap_like_fig_8g(self):
+        import antigravity_bridge as ab
+
+        # Exact RFdiffusion Page 9 right-column wrap false positive: "Extended Data\nFig. 8g); an increase..."
+        is_cap, lab = ab._is_figure_caption_block(
+            "Fig. 8g); an increase of roughly two orders of magnitude over our previous Rosetta-based method.",
+            is_bold=False,
+        )
+        self.assertFalse(is_cap)
+        self.assertIsNone(lab)
+
+        # Also reject inline range / parenthetical continuations
+        self.assertEqual(ab._is_figure_caption_block("Fig. 2–4 show comparable affinities across all targets.", False), (False, None))
+        self.assertEqual(ab._is_figure_caption_block("Fig. 3), whereas the control remained flat across concentrations.", False), (False, None))
+
+        # Real captions MUST still match cleanly
+        self.assertEqual(ab._is_figure_caption_block("Fig. 5 | Symmetric motif scaffolding with RFdiffusion.", True), (True, "Fig. 5"))
+        self.assertEqual(ab._is_figure_caption_block("Extended Data Fig. 8 | See next page for caption.", True), (True, "Extended Data Fig. 8"))
+        self.assertEqual(ab._is_figure_caption_block("Fig. S2. Additional validation of binding affinity.", False), (True, "Fig. S2"))
+
 
 if __name__ == "__main__":
     unittest.main()
